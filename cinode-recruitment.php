@@ -487,7 +487,16 @@ function cinode_recruitment_fetch_custom_field_definitions($entity_type)
 	);
 
 	$response = wp_remote_post($url, $args);
-	if (is_wp_error($response) || wp_remote_retrieve_response_code($response) !== 200) {
+	if (is_wp_error($response)) {
+		cinode_recruitment_custom_field_definitions_error($entity_type, $response->get_error_message());
+		return array();
+	}
+	$response_code = wp_remote_retrieve_response_code($response);
+	if ($response_code !== 200) {
+		cinode_recruitment_custom_field_definitions_error(
+			$entity_type,
+			'HTTP ' . $response_code . ' ' . substr(wp_strip_all_tags((string) wp_remote_retrieve_body($response)), 0, 300)
+		);
 		return array();
 	}
 
@@ -497,6 +506,19 @@ function cinode_recruitment_fetch_custom_field_definitions($entity_type)
 	set_transient($cache_key, $definitions, 5 * MINUTE_IN_SECONDS);
 
 	return $definitions;
+}
+
+/**
+ * Remember (or read) why the last definitions fetch for an entity type
+ * failed, so the settings page can tell the admin what Cinode answered.
+ */
+function cinode_recruitment_custom_field_definitions_error($entity_type, $message = null)
+{
+	static $errors = array();
+	if ($message !== null) {
+		$errors[intval($entity_type)] = $message;
+	}
+	return $errors[intval($entity_type)] ?? '';
 }
 
 /**

@@ -300,6 +300,12 @@ function cinode_recruitment_admin_render_custom_field_picker($recipient_type, $t
 				<p class="cinode-notice cinode-notice--info">
 					<span class="dashicons dashicons-info-outline" aria-hidden="true"></span>
 					<?php esc_html_e( 'No custom fields could be loaded from Cinode. Check the API credentials and that the Custom Fields module is enabled. Any fields already selected are kept.', 'cinode-recruitment' ); ?>
+					<?php
+					$cf_error = cinode_recruitment_custom_field_definitions_error(cinode_recruitment_custom_field_entity_type($recipient_type));
+					if ($cf_error !== '') :
+					?>
+						<br><?php esc_html_e( 'Cinode answered:', 'cinode-recruitment' ); ?> <code><?php echo esc_html($cf_error); ?></code>
+					<?php endif; ?>
 				</p>
 				<?php foreach ($selected as $field_name) : ?>
 					<input type="hidden" name="<?php echo esc_attr($input_name); ?>" value="<?php echo esc_attr($field_name); ?>" />
