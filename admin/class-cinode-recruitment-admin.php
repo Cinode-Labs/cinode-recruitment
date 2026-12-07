@@ -143,6 +143,12 @@ function cinode_recruitment_sanitize_options($input)
 		$input['option_auto_subcontractor_group_ids'] = sanitize_text_field($raw_auto_ids);
 	}
 
+	// Custom fields shown in the form: field names only. Type, options and
+	// "required" are read from Cinode when the form is rendered and submitted.
+	foreach (array('option_candidate_custom_fields', 'option_subcontractor_custom_fields') as $cf_key) {
+		$input[$cf_key] = cinode_recruitment_sanitize_custom_field_names($input[$cf_key] ?? array());
+	}
+
 	return $input;
 }
 function cinode_recruitment_sanitize_options_sendmail($input)
@@ -266,6 +272,75 @@ function cinode_recruitment_admin_fetch_candidate_pipelines()
 	return $pipelines;
 }
 
+/**
+ * One card in the Custom Fields tab: a checkbox per Cinode custom field
+ * for the given recipient type.
+ */
+function cinode_recruitment_admin_render_custom_field_picker($recipient_type, $title, $cinode_opts, $api_valid)
+{
+	$option_key  = cinode_recruitment_custom_field_option_key($recipient_type);
+	$input_name  = 'cinode_recruitment_options[' . $option_key . '][]';
+	$selected    = cinode_recruitment_sanitize_custom_field_names($cinode_opts[$option_key] ?? array());
+	$definitions = $api_valid ? cinode_recruitment_fetch_custom_field_definitions(cinode_recruitment_custom_field_entity_type($recipient_type)) : array();
+	$type_labels = array(
+		CINODE_RECRUITMENT_CF_TYPE_TEXT     => __( 'Text', 'cinode-recruitment' ),
+		CINODE_RECRUITMENT_CF_TYPE_NUMBER   => __( 'Number', 'cinode-recruitment' ),
+		CINODE_RECRUITMENT_CF_TYPE_DROPDOWN => __( 'Dropdown', 'cinode-recruitment' ),
+	);
+?>
+	<div class="postbox cinode-card">
+		<div class="postbox-header">
+			<h2 class="hndle">
+				<span class="dashicons dashicons-forms" aria-hidden="true"></span>
+				<?php echo esc_html($title); ?>
+			</h2>
+		</div>
+		<div class="inside">
+			<?php if (empty($definitions)) : ?>
+				<p class="cinode-notice cinode-notice--info">
+					<span class="dashicons dashicons-info-outline" aria-hidden="true"></span>
+					<?php esc_html_e( 'No custom fields could be loaded from Cinode. Check the API credentials and that the Custom Fields module is enabled. Any fields already selected are kept.', 'cinode-recruitment' ); ?>
+				</p>
+				<?php foreach ($selected as $field_name) : ?>
+					<input type="hidden" name="<?php echo esc_attr($input_name); ?>" value="<?php echo esc_attr($field_name); ?>" />
+				<?php endforeach; ?>
+			<?php else : ?>
+				<p><?php esc_html_e( 'Tick the fields to show in the form. A field that is required in Cinode is also required in the form.', 'cinode-recruitment' ); ?></p>
+				<fieldset>
+					<?php foreach ($definitions as $definition) :
+						$field_name = (string) ($definition['fieldName'] ?? '');
+						if ($field_name === '' || empty($definition['isActive'])) {
+							continue;
+						}
+						$fillable = cinode_recruitment_custom_field_is_fillable($definition);
+						$type     = intval($definition['fieldType'] ?? 0);
+					?>
+						<label style="display:block;margin-bottom:.4rem;">
+							<input
+								type="checkbox"
+								name="<?php echo esc_attr($input_name); ?>"
+								value="<?php echo esc_attr($field_name); ?>"
+								<?php checked(in_array($field_name, $selected, true)); ?>
+								<?php disabled(!$fillable); ?>
+							/>
+							<?php echo esc_html(cinode_recruitment_custom_field_label($definition)); ?>
+							<code><?php echo esc_html($field_name); ?></code>
+							<span class="description">&mdash; <?php echo esc_html($type_labels[$type] ?? __( 'Unsupported type', 'cinode-recruitment' )); ?></span>
+							<?php if (cinode_recruitment_custom_field_is_required($definition)) : ?>
+								<strong><?php esc_html_e( 'Required in Cinode', 'cinode-recruitment' ); ?></strong>
+							<?php endif; ?>
+							<?php if (!$fillable) : ?>
+								<em><?php esc_html_e( '(read-only or hidden in Cinode, cannot be shown)', 'cinode-recruitment' ); ?></em>
+							<?php endif; ?>
+						</label>
+					<?php endforeach; ?>
+				</fieldset>
+			<?php endif; ?>
+		</div>
+	</div>
+<?php
+}
+
 function cinode_recruitment_settings_page()
 {
 	$cinode_opts = get_option('cinode_recruitment_options', array());
@@ -319,6 +394,10 @@ function cinode_recruitment_settings_page()
 		<a href="#tab-candidate" class="nav-tab" data-tab="tab-candidate">
 			<span class="dashicons dashicons-id" aria-hidden="true"></span>
 			<span class="cinode-tab-label"><?php esc_html_e( 'Candidate Defaults', 'cinode-recruitment' ); ?></span>
+		</a>
+		<a href="#tab-custom-fields" class="nav-tab" data-tab="tab-custom-fields">
+			<span class="dashicons dashicons-forms" aria-hidden="true"></span>
+			<span class="cinode-tab-label"><?php esc_html_e( 'Custom Fields', 'cinode-recruitment' ); ?></span>
 		</a>
 		<a href="#tab-email" class="nav-tab" data-tab="tab-email">
 			<span class="dashicons dashicons-email-alt" aria-hidden="true"></span>
@@ -685,6 +764,20 @@ function cinode_recruitment_settings_page()
 				</div>
 			</div>
 		</div><!-- #tab-candidate -->
+
+		<!-- TAB: Custom Fields -->
+		<div id="tab-custom-fields" class="cinode-tab-content" style="display:none;">
+			<?php
+			$cf_sections = array(
+				'candidate'     => __( 'Candidate form', 'cinode-recruitment' ),
+				'subcontractor' => __( 'Subcontractor form', 'cinode-recruitment' ),
+			);
+			foreach ($cf_sections as $cf_recipient => $cf_title) :
+				cinode_recruitment_admin_render_custom_field_picker($cf_recipient, $cf_title, $cinode_opts, $api_valid);
+			endforeach;
+			?>
+			<?php submit_button( __( 'Save Custom Fields', 'cinode-recruitment' ), 'primary large', 'submit', true); ?>
+		</div><!-- #tab-custom-fields -->
 
 	</form><!-- #cinode-main-settings-form -->
 

@@ -143,6 +143,16 @@ if (!function_exists('wp_remote_get')) {
     }
 }
 
+if (!function_exists('wp_remote_request')) {
+    function wp_remote_request($url, $args = array()) {
+        return _cinode_test_dispatch_http($url, $args);
+    }
+}
+
+if (!function_exists('get_locale')) {
+    function get_locale() { return $GLOBALS['__wp_locale'] ?? 'en_US'; }
+}
+
 if (!function_exists('wp_remote_retrieve_response_code')) {
     function wp_remote_retrieve_response_code($response) {
         if (is_wp_error($response)) {

@@ -51,6 +51,17 @@ jQuery(document).ready(function ($) {
     var availableFrom = currentForm.find("input[name='availableFrom']");
     var gender      = currentForm.find("select[name='gender']");
 
+    // Cinode custom fields. Read by data attribute, never by building a
+    // selector from the field name, since names may contain any character.
+    var customFieldInputs = currentForm.find('.cinode-custom-field');
+    function customFieldValue(el) {
+      var value = $(el).val();
+      if (Array.isArray(value)) {
+        return value.filter(function (v) { return v !== ''; });
+      }
+      return value === null || value === undefined ? '' : String(value).trim();
+    }
+
     // Collect subcontractor group IDs (checkboxes or single select).
     var subcontractorGroupIds = [];
     currentForm.find('input[name="subcontractorGroupIds[]"]:checked').each(function () {
@@ -79,6 +90,17 @@ jQuery(document).ready(function ($) {
         formData.append('currencyId', currencyId);
         formData.append('recipient_type', recipientType);
         formData.append('parse_cv', parseCV ? '1' : '0');
+
+        if (customFieldInputs.length > 0) {
+          var customFields = {};
+          customFieldInputs.each(function () {
+            var value = customFieldValue(this);
+            if (value.length > 0) {
+              customFields[$(this).data('field-name')] = value;
+            }
+          });
+          formData.append('customFields', JSON.stringify(customFields));
+        }
 
         if (recipientType === 'subcontractor') {
           formData.append('gender', gender.length > 0 ? gender.val() : '0');
@@ -181,6 +203,17 @@ jQuery(document).ready(function ($) {
       } else {
         currentForm.find('.cinode-gender-required').hide();
       }
+
+      // Custom fields that are required in Cinode.
+      customFieldInputs.each(function () {
+        var alert = $(this).closest('.cinode-custom-field-wrap').find('.cinode-custom-field-required');
+        if ($(this).data('required') === true && customFieldValue(this).length === 0) {
+          alert.show();
+          errorMessage.push(($(this).data('field-name') || 'Custom field') + ' is required');
+        } else {
+          alert.hide();
+        }
+      });
 
       return errorMessage;
     }

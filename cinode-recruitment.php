@@ -185,6 +185,10 @@ function cinode_recruitment_route()
 						'type' => 'string',
 						'description' => 'Whether to import the uploaded CV into the applicant\'s Cinode user profile',
 					),
+					'customFields' => array(
+						'type' => 'string',
+						'description' => 'JSON object of Cinode custom field values keyed by field name',
+					),
 
 					'files' => array(),
 				)
@@ -206,8 +210,19 @@ function cinodeRecruitmentPost($postData)
 
 	$recipient_type = sanitize_text_field($postData['recipient_type'] ?? 'candidate');
 
+	// Validate custom fields before anything is created in Cinode, so a
+	// missing required field never leaves a half-created applicant behind.
+	$custom_fields = cinode_recruitment_collect_custom_field_values(
+		$postData['customFields'] ?? '',
+		cinode_recruitment_selected_custom_field_definitions($recipient_type)
+	);
+	if (!empty($custom_fields['missing']) || !empty($custom_fields['invalid'])) {
+		return cinode_recruitment_rest_status_response(400);
+	}
+	$custom_field_values = $custom_fields['values'];
+
 	if ($recipient_type === 'subcontractor') {
-		return cinode_recruitment_create_subcontractor($postData, $companyId, $token, $cinode_recruitment_options);
+		return cinode_recruitment_create_subcontractor($postData, $companyId, $token, $cinode_recruitment_options, $custom_field_values);
 	}
 
 	// --- Candidate flow (original) ---
@@ -277,6 +292,12 @@ function cinodeRecruitmentPost($postData)
 		$json_response = json_decode(wp_remote_retrieve_body($post_result), true);
 		$candidateId   = $json_response['id'] ?? null;
 
+		// The candidate create model has no custom field property, so set
+		// the values with a separate call once the candidate exists.
+		if (!empty($candidateId) && !empty($custom_field_values)) {
+			cinode_recruitment_update_candidate_custom_fields($companyId, $token, $candidateId, $custom_field_values);
+		}
+
 		// Parse CV: first create a user account for the candidate, then import the CV
 		$parse_cv = $postData['parse_cv'] ?? '0';
 		if (($parse_cv === '1' || $parse_cv === true) && !empty($candidateId) && !empty($postData->get_file_params())) {
@@ -296,7 +317,7 @@ function cinodeRecruitmentPost($postData)
 	return cinode_recruitment_rest_status_response($response_code);
 }
 
-function cinode_recruitment_create_subcontractor($postData, $companyId, $token, $options)
+function cinode_recruitment_create_subcontractor($postData, $companyId, $token, $options, $custom_field_values = array())
 {
 	$url = "https://api.cinode.app/v0.1/companies/" . $companyId . "/subcontractors";
 
@@ -321,6 +342,10 @@ function cinode_recruitment_create_subcontractor($postData, $companyId, $token, 
 		'currencyId'      => intval($postData['currencyId'] ?? 1),
 		'createProfile'   => true,
 	);
+
+	if (!empty($custom_field_values)) {
+		$body['customFieldValues'] = $custom_field_values;
+	}
 
 	$args = array(
 		'body'    => wp_json_encode($body),
@@ -393,6 +418,400 @@ function cinode_recruitment_rest_status_response($status)
 }
 
 add_action('rest_api_init', 'cinode_recruitment_route');
+
+/* ------------------------------------------------------------------
+ * Custom fields
+ *
+ * Admins pick which Cinode custom fields appear in the form, per
+ * recipient type. Only the field names are stored; type, options and
+ * "required" always come from the live Cinode definitions, so a field
+ * that is required in Cinode is required in the form as well.
+ * ----------------------------------------------------------------*/
+
+/** Cinode CustomFieldEntityType values. */
+const CINODE_RECRUITMENT_CF_ENTITY_SUBCONTRACTOR = 3;
+const CINODE_RECRUITMENT_CF_ENTITY_CANDIDATE     = 5;
+
+/** Cinode CustomFieldType values. */
+const CINODE_RECRUITMENT_CF_TYPE_TEXT     = 1;
+const CINODE_RECRUITMENT_CF_TYPE_NUMBER   = 2;
+const CINODE_RECRUITMENT_CF_TYPE_DROPDOWN = 3;
+
+function cinode_recruitment_custom_field_entity_type($recipient_type)
+{
+	return $recipient_type === 'subcontractor'
+		? CINODE_RECRUITMENT_CF_ENTITY_SUBCONTRACTOR
+		: CINODE_RECRUITMENT_CF_ENTITY_CANDIDATE;
+}
+
+/**
+ * The option key that holds the selected field names for a recipient type.
+ */
+function cinode_recruitment_custom_field_option_key($recipient_type)
+{
+	return $recipient_type === 'subcontractor'
+		? 'option_subcontractor_custom_fields'
+		: 'option_candidate_custom_fields';
+}
+
+/**
+ * Fetch the active custom field definitions for an entity type.
+ * Returns an empty array when the API is unreachable or the company does
+ * not have the Custom Fields module.
+ */
+function cinode_recruitment_fetch_custom_field_definitions($entity_type)
+{
+	$opts      = get_option('cinode_recruitment_options', array());
+	$companyId = $opts['option_companyId'] ?? '';
+	$token     = $opts['option_apiKey'] ?? '';
+
+	if (empty($companyId) || empty($token)) {
+		return array();
+	}
+
+	$cache_key = 'cinode_cf_defs_' . md5((string) $companyId . $token . '_' . intval($entity_type));
+	$cached    = get_transient($cache_key);
+	if ($cached !== false) {
+		return $cached;
+	}
+
+	$url  = 'https://api.cinode.app/v0.1/companies/' . intval($companyId) . '/custom-field-definitions/search';
+	$args = array(
+		'body'    => wp_json_encode(array('entityType' => intval($entity_type))),
+		'headers' => array(
+			'Accept'        => 'application/json',
+			'Content-Type'  => 'application/json',
+			'Authorization' => 'Bearer ' . $token,
+		),
+		'timeout' => 10,
+	);
+
+	$response = wp_remote_post($url, $args);
+	if (is_wp_error($response) || wp_remote_retrieve_response_code($response) !== 200) {
+		return array();
+	}
+
+	$definitions = json_decode(wp_remote_retrieve_body($response), true);
+	$definitions = is_array($definitions) ? array_values(array_filter($definitions, 'is_array')) : array();
+
+	set_transient($cache_key, $definitions, 5 * MINUTE_IN_SECONDS);
+
+	return $definitions;
+}
+
+/**
+ * Whether an applicant can fill in this field: it is active, of a known
+ * type, and Cinode does not mark it read-only or hidden.
+ */
+function cinode_recruitment_custom_field_is_fillable($definition)
+{
+	if (!is_array($definition) || empty($definition['fieldName']) || empty($definition['isActive'])) {
+		return false;
+	}
+
+	$type = intval($definition['fieldType'] ?? 0);
+	if (!in_array($type, array(CINODE_RECRUITMENT_CF_TYPE_TEXT, CINODE_RECRUITMENT_CF_TYPE_NUMBER, CINODE_RECRUITMENT_CF_TYPE_DROPDOWN), true)) {
+		return false;
+	}
+
+	$access = $definition['config']['fieldAccess'] ?? null;
+
+	return $access === null || intval($access) === 0; // 0 = ReadWrite
+}
+
+function cinode_recruitment_custom_field_is_required($definition)
+{
+	return !empty($definition['config']['isRequired']);
+}
+
+/**
+ * Normalise a stored or submitted list of field names.
+ */
+function cinode_recruitment_sanitize_custom_field_names($names)
+{
+	if (!is_array($names)) {
+		$names = explode(',', (string) $names);
+	}
+
+	$clean = array();
+	foreach ($names as $name) {
+		$name = sanitize_text_field((string) $name);
+		if ($name !== '' && !in_array($name, $clean, true)) {
+			$clean[] = $name;
+		}
+	}
+
+	return $clean;
+}
+
+/**
+ * The definitions to show in the form for a recipient type: the fields the
+ * admin selected that exist in Cinode and can be filled in, in the
+ * admin's order.
+ */
+function cinode_recruitment_selected_custom_field_definitions($recipient_type)
+{
+	$opts     = get_option('cinode_recruitment_options', array());
+	$selected = cinode_recruitment_sanitize_custom_field_names($opts[cinode_recruitment_custom_field_option_key($recipient_type)] ?? array());
+
+	if (empty($selected)) {
+		return array();
+	}
+
+	$by_name = array();
+	foreach (cinode_recruitment_fetch_custom_field_definitions(cinode_recruitment_custom_field_entity_type($recipient_type)) as $definition) {
+		if (cinode_recruitment_custom_field_is_fillable($definition)) {
+			$by_name[$definition['fieldName']] = $definition;
+		}
+	}
+
+	$result = array();
+	foreach ($selected as $name) {
+		if (isset($by_name[$name])) {
+			$result[] = $by_name[$name];
+		}
+	}
+
+	return $result;
+}
+
+/**
+ * Pick a string from a Cinode localised map ({"en": "...", "sv": "..."})
+ * using the site language, then English, then the first entry.
+ */
+function cinode_recruitment_localized_text($map, $fallback = '')
+{
+	if (!is_array($map) || empty($map)) {
+		return (string) $fallback;
+	}
+
+	$locale = function_exists('get_locale') ? (string) get_locale() : '';
+	$lang   = strtolower(substr($locale, 0, 2));
+
+	foreach (array($lang, 'en') as $key) {
+		if ($key !== '' && isset($map[$key]) && $map[$key] !== '') {
+			return (string) $map[$key];
+		}
+	}
+
+	foreach ($map as $value) {
+		if (is_string($value) && $value !== '') {
+			return $value;
+		}
+	}
+
+	return (string) $fallback;
+}
+
+function cinode_recruitment_custom_field_label($definition)
+{
+	return cinode_recruitment_localized_text($definition['displayName'] ?? array(), $definition['fieldName'] ?? '');
+}
+
+/**
+ * Active dropdown options as [id => label].
+ */
+function cinode_recruitment_custom_field_options($definition)
+{
+	$options = array();
+	foreach (($definition['config']['options'] ?? array()) as $option) {
+		if (!is_array($option) || !isset($option['id']) || $option['id'] === '') {
+			continue;
+		}
+		if (array_key_exists('isActive', $option) && !$option['isActive']) {
+			continue;
+		}
+		$id           = (string) $option['id'];
+		$options[$id] = cinode_recruitment_localized_text($option['label'] ?? array(), $id);
+	}
+
+	return $options;
+}
+
+/**
+ * Validate and convert submitted custom field values against the selected
+ * definitions. Values for fields that were not selected are dropped.
+ *
+ * @param string|array $raw         JSON object (or array) keyed by field name.
+ * @param array        $definitions Selected definitions.
+ * @return array{values: array, missing: string[], invalid: string[]}
+ */
+function cinode_recruitment_collect_custom_field_values($raw, $definitions)
+{
+	if (is_string($raw)) {
+		$raw = $raw === '' ? array() : json_decode($raw, true);
+	}
+	if (!is_array($raw)) {
+		$raw = array();
+	}
+
+	$values  = array();
+	$missing = array();
+	$invalid = array();
+
+	foreach ($definitions as $definition) {
+		$name     = $definition['fieldName'];
+		$config   = is_array($definition['config'] ?? null) ? $definition['config'] : array();
+		$type     = intval($definition['fieldType'] ?? 0);
+		$required = cinode_recruitment_custom_field_is_required($definition);
+		$input    = $raw[$name] ?? null;
+		$value    = null;
+
+		if ($type === CINODE_RECRUITMENT_CF_TYPE_TEXT) {
+			if (is_scalar($input)) {
+				$text = !empty($config['multiline']) ? sanitize_textarea_field((string) $input) : sanitize_text_field((string) $input);
+				if ($text !== '') {
+					$length = function_exists('mb_strlen') ? mb_strlen($text) : strlen($text);
+					if ((isset($config['minLength']) && $length < intval($config['minLength']))
+						|| (isset($config['maxLength']) && $length > intval($config['maxLength']))) {
+						$invalid[] = $name;
+						continue;
+					}
+					$value = $text;
+				}
+			}
+		} elseif ($type === CINODE_RECRUITMENT_CF_TYPE_NUMBER) {
+			if (is_scalar($input) && trim((string) $input) !== '') {
+				$number = str_replace(',', '.', trim((string) $input));
+				if (!is_numeric($number)) {
+					$invalid[] = $name;
+					continue;
+				}
+				$number = (float) $number;
+				if ((isset($config['min']) && $number < (float) $config['min'])
+					|| (isset($config['max']) && $number > (float) $config['max'])) {
+					$invalid[] = $name;
+					continue;
+				}
+				$value = (isset($config['decimals']) && intval($config['decimals']) === 0) ? (int) round($number) : $number;
+			}
+		} elseif ($type === CINODE_RECRUITMENT_CF_TYPE_DROPDOWN) {
+			$chosen  = is_array($input) ? $input : (($input === null || $input === '') ? array() : array($input));
+			$allowed = cinode_recruitment_custom_field_options($definition);
+			$ids     = array();
+			foreach ($chosen as $id) {
+				if (!is_scalar($id)) {
+					continue;
+				}
+				$id = (string) $id;
+				if ($id === '') {
+					continue;
+				}
+				if (!array_key_exists($id, $allowed)) {
+					$invalid[] = $name;
+					continue 2;
+				}
+				if (!in_array($id, $ids, true)) {
+					$ids[] = $id;
+				}
+			}
+			if (count($ids) > 1 && empty($config['isMultiSelect'])) {
+				$invalid[] = $name;
+				continue;
+			}
+			if (!empty($ids)) {
+				$value = $ids;
+			}
+		}
+
+		if ($value === null) {
+			if ($required) {
+				$missing[] = $name;
+			}
+			continue;
+		}
+
+		$values[$name] = $value;
+	}
+
+	return array('values' => $values, 'missing' => $missing, 'invalid' => $invalid);
+}
+
+function cinode_recruitment_update_candidate_custom_fields($companyId, $token, $candidateId, $values)
+{
+	$url  = 'https://api.cinode.app/v0.1/companies/' . $companyId . '/candidates/' . intval($candidateId) . '/custom-fields';
+	$args = array(
+		'method'  => 'PUT',
+		'body'    => wp_json_encode($values),
+		'headers' => array(
+			'Accept'        => 'application/json',
+			'Content-Type'  => 'application/json',
+			'Authorization' => 'Bearer ' . $token,
+		),
+	);
+
+	$result = wp_remote_request($url, $args);
+
+	if (is_wp_error($result)) {
+		error_log('Cinode Recruitment: candidate custom fields update failed – ' . $result->get_error_message());
+	} else {
+		$response_code = wp_remote_retrieve_response_code($result);
+		if ($response_code < 200 || $response_code >= 300) {
+			error_log('Cinode Recruitment: candidate custom fields update returned HTTP ' . $response_code . ' – ' . wp_remote_retrieve_body($result));
+		}
+	}
+
+	return $result;
+}
+
+/**
+ * Print the selected custom fields for the public form.
+ */
+function cinode_recruitment_render_custom_fields($definitions, $uid, $required_msg)
+{
+	foreach ($definitions as $index => $definition) {
+		$name     = $definition['fieldName'];
+		$config   = is_array($definition['config'] ?? null) ? $definition['config'] : array();
+		$type     = intval($definition['fieldType'] ?? 0);
+		$required = cinode_recruitment_custom_field_is_required($definition);
+		$id       = 'cinode-cf-' . $uid . '-' . $index;
+		$label    = cinode_recruitment_custom_field_label($definition);
+		$help     = cinode_recruitment_localized_text($definition['description'] ?? array());
+		$common   = ' id="' . esc_attr($id) . '" class="cinode-custom-field" data-field-name="' . esc_attr($name) . '"'
+			. ' data-required="' . ($required ? 'true' : 'false') . '" aria-required="' . ($required ? 'true' : 'false') . '"';
+		$placeholder = isset($config['placeholder']) && $config['placeholder'] !== '' ? ' placeholder="' . esc_attr($config['placeholder']) . '"' : '';
+
+		echo '<div class="cinode-custom-field-wrap">';
+		echo '<label for="' . esc_attr($id) . '">' . esc_html($label) . ($required ? ' *' : '') . '</label><br>';
+
+		if ($type === CINODE_RECRUITMENT_CF_TYPE_DROPDOWN) {
+			$multiple = !empty($config['isMultiSelect']);
+			echo '<select' . $common . ($multiple ? ' multiple="multiple"' : '') . '>';
+			if (!$multiple) {
+				echo '<option value="">' . esc_html($config['placeholder'] ?? '') . '</option>';
+			}
+			foreach (cinode_recruitment_custom_field_options($definition) as $option_id => $option_label) {
+				echo '<option value="' . esc_attr($option_id) . '">' . esc_html($option_label) . '</option>';
+			}
+			echo '</select>';
+		} elseif ($type === CINODE_RECRUITMENT_CF_TYPE_NUMBER) {
+			$attrs = '';
+			if (isset($config['min'])) {
+				$attrs .= ' min="' . esc_attr((string) $config['min']) . '"';
+			}
+			if (isset($config['max'])) {
+				$attrs .= ' max="' . esc_attr((string) $config['max']) . '"';
+			}
+			$decimals = isset($config['decimals']) ? max(0, intval($config['decimals'])) : null;
+			$attrs   .= ' step="' . ($decimals === null ? 'any' : esc_attr($decimals === 0 ? '1' : '0.' . str_repeat('0', $decimals - 1) . '1')) . '"';
+			echo '<input type="number"' . $common . $attrs . $placeholder . ' value="">';
+		} elseif (!empty($config['multiline'])) {
+			$attrs = isset($config['maxLength']) ? ' maxlength="' . intval($config['maxLength']) . '"' : '';
+			echo '<textarea' . $common . $attrs . $placeholder . ' rows="3"></textarea>';
+		} else {
+			$attrs = isset($config['maxLength']) ? ' maxlength="' . intval($config['maxLength']) . '"' : '';
+			echo '<input type="text"' . $common . $attrs . $placeholder . ' value="">';
+		}
+
+		if ($help !== '') {
+			echo '<br><small class="cinode-custom-field-help">' . esc_html($help) . '</small>';
+		}
+		if ($required) {
+			echo '<span role="alert" class="alert-required cinode-custom-field-required" style="display:none">' . esc_html($required_msg) . '</span>';
+		}
+		echo '</div><br>';
+	}
+}
 
 function cinode_recruitment_allowed_cv_mimes()
 {
@@ -1092,6 +1511,12 @@ function cinode_recruitment_shortcode($atts = [])
 					if ($is_subcontractor && $show_subcontractor_groups) {
 						cinode_recruitment_subcontractor_groups($args['groups_label'], $subcontractor_group_ids, $subcontractor_group_sel);
 					}
+
+					cinode_recruitment_render_custom_fields(
+						cinode_recruitment_selected_custom_field_definitions($args['recipient_type']),
+						$uid,
+						$args['requiredfield_msg']
+					);
 
 					?>
 					<br>
