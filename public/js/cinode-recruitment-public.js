@@ -96,7 +96,7 @@ jQuery(document).ready(function ($) {
           customFieldInputs.each(function () {
             var value = customFieldValue(this);
             if (value.length > 0) {
-              customFields[$(this).data('field-name')] = value;
+              customFields[$(this).attr('data-field-name')] = value;
             }
           });
           formData.append('customFields', JSON.stringify(customFields));
@@ -209,7 +209,7 @@ jQuery(document).ready(function ($) {
         var alert = $(this).closest('.cinode-custom-field-wrap').find('.cinode-custom-field-required');
         if ($(this).data('required') === true && customFieldValue(this).length === 0) {
           alert.show();
-          errorMessage.push(($(this).data('field-name') || 'Custom field') + ' is required');
+          errorMessage.push(($(this).attr('data-field-name') || 'Custom field') + ' is required');
         } else {
           alert.hide();
         }
@@ -239,14 +239,23 @@ jQuery(document).ready(function ($) {
             currentForm.find(':input').not(':button, :submit, :reset, :hidden').val('');
             currentForm.find('.file-name').text('');
           } else {
-            currentForm.find('.cinode-error-msg').show(300);
-            setTimeout(function () {
-              currentForm.find('.cinode-error-msg').fadeOut('fast');
-            }, 6000);
-            currentForm.find('.spinner').hide();
+            showSubmitError(currentForm);
           }
         },
+        // Non-2xx responses (400 for invalid custom fields, 415, 500)
+        // land here; without this the spinner would never stop.
+        error: function () {
+          showSubmitError(currentForm);
+        },
       });
+    }
+
+    function showSubmitError(currentForm) {
+      currentForm.find('.cinode-error-msg').show(300);
+      setTimeout(function () {
+        currentForm.find('.cinode-error-msg').fadeOut('fast');
+      }, 6000);
+      currentForm.find('.spinner').hide();
     }
   });
 

@@ -754,6 +754,18 @@ function cinode_recruitment_update_candidate_custom_fields($companyId, $token, $
 	return $result;
 }
 
+function cinode_recruitment_custom_field_length_attrs($config)
+{
+	$attrs = '';
+	if (isset($config['minLength']) && intval($config['minLength']) > 0) {
+		$attrs .= ' minlength="' . intval($config['minLength']) . '"';
+	}
+	if (isset($config['maxLength']) && intval($config['maxLength']) > 0) {
+		$attrs .= ' maxlength="' . intval($config['maxLength']) . '"';
+	}
+	return $attrs;
+}
+
 /**
  * Print the selected custom fields for the public form.
  */
@@ -796,10 +808,10 @@ function cinode_recruitment_render_custom_fields($definitions, $uid, $required_m
 			$attrs   .= ' step="' . ($decimals === null ? 'any' : esc_attr($decimals === 0 ? '1' : '0.' . str_repeat('0', $decimals - 1) . '1')) . '"';
 			echo '<input type="number"' . $common . $attrs . $placeholder . ' value="">';
 		} elseif (!empty($config['multiline'])) {
-			$attrs = isset($config['maxLength']) ? ' maxlength="' . intval($config['maxLength']) . '"' : '';
+			$attrs = cinode_recruitment_custom_field_length_attrs($config);
 			echo '<textarea' . $common . $attrs . $placeholder . ' rows="3"></textarea>';
 		} else {
-			$attrs = isset($config['maxLength']) ? ' maxlength="' . intval($config['maxLength']) . '"' : '';
+			$attrs = cinode_recruitment_custom_field_length_attrs($config);
 			echo '<input type="text"' . $common . $attrs . $placeholder . ' value="">';
 		}
 
