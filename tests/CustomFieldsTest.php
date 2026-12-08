@@ -180,7 +180,79 @@ class CustomFieldsTest extends TestCase
         $GLOBALS['__pre_http_request'] = fn () => ['response' => ['code' => 403], 'body' => '{}'];
 
         $this->assertSame([], cinode_recruitment_fetch_custom_field_definitions(5));
-        $this->assertSame([], $GLOBALS['__wp_transients'], 'a failed fetch must not be cached');
+        $this->assertSame([], array_filter(
+            $GLOBALS['__wp_transients'],
+            fn ($key) => !str_starts_with($key, 'cinode_cf_defs_fail_'),
+            ARRAY_FILTER_USE_KEY
+        ), 'a failed fetch must not be cached as definitions');
+    }
+
+    #[Test]
+    public function failed_fetch_is_remembered_so_cinode_is_not_called_on_every_request(): void
+    {
+        $calls = 0;
+        $GLOBALS['__pre_http_request'] = function () use (&$calls) {
+            $calls++;
+            return ['response' => ['code' => 403], 'body' => 'module missing'];
+        };
+
+        cinode_recruitment_fetch_custom_field_definitions(5);
+        cinode_recruitment_fetch_custom_field_definitions(5);
+        cinode_recruitment_fetch_custom_field_definitions(5);
+
+        $this->assertSame(1, $calls);
+        $this->assertStringContainsString('HTTP 403', cinode_recruitment_custom_field_definitions_error(5));
+    }
+
+    #[Test]
+    public function last_good_definitions_are_used_when_cinode_fails(): void
+    {
+        $this->fakeCinode();
+        $this->assertCount(5, cinode_recruitment_fetch_custom_field_definitions(5));
+
+        // The 5-minute cache expires and Cinode is down.
+        $GLOBALS['__wp_transients'] = [];
+        $GLOBALS['__pre_http_request'] = fn () => new WP_Error('http_request_failed', 'timeout');
+
+        $names = array_column(cinode_recruitment_fetch_custom_field_definitions(5), 'fieldName');
+
+        $this->assertContains('shoeSize', $names);
+        $this->assertStringContainsString('timeout', cinode_recruitment_custom_field_definitions_error(5));
+    }
+
+    #[Test]
+    public function last_good_definitions_are_not_used_for_another_company(): void
+    {
+        $this->fakeCinode();
+        cinode_recruitment_fetch_custom_field_definitions(5);
+
+        $GLOBALS['__wp_transients'] = [];
+        $GLOBALS['__wp_options']['cinode_recruitment_options']['option_companyId'] = '43';
+        $GLOBALS['__pre_http_request'] = fn () => new WP_Error('http_request_failed', 'timeout');
+
+        $this->assertSame([], cinode_recruitment_fetch_custom_field_definitions(5));
+    }
+
+    #[Test]
+    public function required_fields_are_still_enforced_when_cinode_fails_after_a_good_load(): void
+    {
+        $this->fakeCinode();
+        cinode_recruitment_fetch_custom_field_definitions(5);
+
+        $GLOBALS['__wp_transients'] = [];
+        $log = &$this->httpLog;
+        $GLOBALS['__pre_http_request'] = function (string $url, array $args) use (&$log) {
+            $log[] = ['url' => $url, 'args' => $args];
+            if ($url === self::DEFINITIONS_URL) {
+                return new WP_Error('http_request_failed', 'timeout');
+            }
+            return ['response' => ['code' => 201], 'body' => json_encode(['id' => 5])];
+        };
+
+        $response = cinodeRecruitmentPost($this->makePostData(['customFields' => json_encode(['notes' => 'hi'])]));
+
+        $this->assertSame(400, $response->status);
+        $this->assertCount(0, $this->requestsTo('/companies/42/candidates'));
     }
 
     #[Test]
@@ -218,10 +290,78 @@ class CustomFieldsTest extends TestCase
     }
 
     #[Test]
-    public function field_names_are_sanitized_without_changing_case(): void
+    public function field_names_are_kept_exactly_as_cinode_has_them(): void
     {
-        $this->assertSame(['shoeSize', 'VAT_no'], cinode_recruitment_sanitize_custom_field_names(['shoeSize', ' VAT_no ', '', 'shoeSize']));
-        $this->assertSame(['a', 'b'], cinode_recruitment_sanitize_custom_field_names('a,b'));
+        $this->assertSame(
+            ['shoeSize', 'a  b', 'x<y', 'p%20q', ' VAT '],
+            cinode_recruitment_sanitize_custom_field_names(['shoeSize', 'a  b', 'x<y', '', 'p%20q', 'shoeSize', ' VAT ', ['nested'], 7])
+        );
+        $this->assertSame([], cinode_recruitment_sanitize_custom_field_names('a,b'));
+    }
+
+    #[Test]
+    public function field_name_with_special_characters_is_still_shown(): void
+    {
+        $GLOBALS['__wp_options']['cinode_recruitment_options']['option_candidate_custom_fields'] = ['a  b<c'];
+        $defs = [['fieldName' => 'a  b<c', 'displayName' => ['en' => 'Odd'], 'fieldType' => 1, 'config' => [], 'isActive' => true]];
+        $GLOBALS['__pre_http_request'] = fn () => ['response' => ['code' => 200], 'body' => json_encode($defs)];
+
+        $this->assertSame(['a  b<c'], array_column(cinode_recruitment_selected_custom_field_definitions('candidate'), 'fieldName'));
+    }
+
+    #[Test]
+    public function saved_selection_keeps_only_fields_that_exist_in_cinode(): void
+    {
+        $this->fakeCinode();
+
+        $this->assertSame(
+            ['notes', 'shoeSize'],
+            cinode_recruitment_filter_custom_field_selection('candidate', ['notes', 'gone', 'shoeSize'])
+        );
+    }
+
+    #[Test]
+    public function saved_selection_is_kept_when_cinode_cannot_be_reached(): void
+    {
+        $GLOBALS['__pre_http_request'] = fn () => new WP_Error('http_request_failed', 'timeout');
+
+        $this->assertSame(['notes', 'gone'], cinode_recruitment_filter_custom_field_selection('candidate', ['notes', 'gone']));
+    }
+
+    #[Test]
+    public function subcontractor_form_adds_fields_cinode_requires_once_any_field_is_shown(): void
+    {
+        $GLOBALS['__wp_options']['cinode_recruitment_options']['option_subcontractor_custom_fields'] = ['website'];
+        $defs = [
+            ['fieldName' => 'website', 'fieldType' => 1, 'config' => [], 'isActive' => true],
+            ['fieldName' => 'vatNumber', 'fieldType' => 1, 'config' => ['isRequired' => true], 'isActive' => true],
+            ['fieldName' => 'locked', 'fieldType' => 1, 'config' => ['isRequired' => true, 'fieldAccess' => 1], 'isActive' => true],
+        ];
+        $GLOBALS['__pre_http_request'] = fn () => ['response' => ['code' => 200], 'body' => json_encode($defs)];
+
+        $this->assertSame(['website', 'vatNumber'], array_column(cinode_recruitment_selected_custom_field_definitions('subcontractor'), 'fieldName'));
+        $this->assertTrue(cinode_recruitment_custom_field_added_by_cinode('subcontractor', $defs[1], ['website']));
+        $this->assertFalse(cinode_recruitment_custom_field_added_by_cinode('subcontractor', $defs[1], []));
+        $this->assertFalse(cinode_recruitment_custom_field_added_by_cinode('candidate', $defs[1], ['website']));
+    }
+
+    #[Test]
+    public function subcontractor_form_without_selected_fields_shows_none(): void
+    {
+        $GLOBALS['__wp_options']['cinode_recruitment_options']['option_subcontractor_custom_fields'] = [];
+        $this->fakeCinode();
+
+        $this->assertSame([], cinode_recruitment_selected_custom_field_definitions('subcontractor'));
+        $this->assertCount(0, $this->httpLog);
+    }
+
+    #[Test]
+    public function candidate_form_does_not_add_unselected_required_fields(): void
+    {
+        $this->fakeCinode();
+
+        $this->assertNotContains('internalScore', array_column(cinode_recruitment_selected_custom_field_definitions('candidate'), 'fieldName'));
+        $this->assertSame(['internalScore'], cinode_recruitment_required_custom_fields_not_shown('candidate', ['shoeSize', 'seniority', 'skills', 'notes']));
     }
 
     /* ------------------------------------------------------------------
@@ -495,5 +635,137 @@ class CustomFieldsTest extends TestCase
         $response = cinodeRecruitmentPost($this->makePostData());
 
         $this->assertSame(201, $response->status);
+    }
+
+    /* ------------------------------------------------------------------
+     * Review fixes: Cinode's own value rules
+     * ----------------------------------------------------------------*/
+
+    private function textDefinition(array $config): array
+    {
+        return ['fieldName' => 'code', 'displayName' => ['en' => 'Code'], 'fieldType' => 1, 'config' => $config, 'isActive' => true];
+    }
+
+    private function numberDefinition(array $config): array
+    {
+        return ['fieldName' => 'num', 'displayName' => ['en' => 'Num'], 'fieldType' => 2, 'config' => $config, 'isActive' => true];
+    }
+
+    private function collect(array $definition, $value): array
+    {
+        return cinode_recruitment_collect_custom_field_values([$definition['fieldName'] => $value], [$definition]);
+    }
+
+    #[Test]
+    public function text_must_match_cinode_pattern_as_a_whole(): void
+    {
+        $def = $this->textDefinition(['validationRegex' => ['pattern' => '[A-Z]{2}\d+', 'type' => 0]]);
+
+        $this->assertSame(['code' => 'SE123'], $this->collect($def, 'SE123')['values']);
+        $this->assertSame(['code'], $this->collect($def, 'se123')['invalid']);
+        $this->assertSame(['code'], $this->collect($def, 'XSE123')['invalid'], 'Cinode anchors the pattern');
+        $this->assertSame(['code'], $this->collect($def, 'SE123x')['invalid'], 'Cinode anchors the pattern');
+    }
+
+    #[Test]
+    public function pattern_alternatives_are_anchored_as_a_group(): void
+    {
+        $def = $this->textDefinition(['validationRegex' => ['pattern' => 'a|b']]);
+
+        $this->assertSame([], $this->collect($def, 'a')['invalid']);
+        $this->assertSame(['code'], $this->collect($def, 'ab')['invalid']);
+    }
+
+    #[Test]
+    public function pattern_with_delimiter_like_characters_works(): void
+    {
+        $tilde = $this->textDefinition(['validationRegex' => ['pattern' => 'a~b\~c/d\\\\~e']]);
+        $this->assertSame([], $this->collect($tilde, 'a~b~c/d\\~e')['invalid']);
+        $this->assertSame(['code'], $this->collect($tilde, 'nope')['invalid']);
+    }
+
+    #[Test]
+    public function pattern_php_cannot_compile_is_skipped_like_cinode_does(): void
+    {
+        $def = $this->textDefinition(['validationRegex' => ['pattern' => '(unclosed']]);
+
+        $this->assertSame(['code' => 'anything'], $this->collect($def, 'anything')['values']);
+    }
+
+    #[Test]
+    public function pattern_is_not_applied_to_empty_optional_value(): void
+    {
+        $def = $this->textDefinition(['validationRegex' => ['pattern' => '\d+']]);
+
+        $this->assertSame(['values' => [], 'missing' => [], 'invalid' => []], $this->collect($def, ''));
+    }
+
+    #[Test]
+    public function text_is_limited_to_cinode_column_length(): void
+    {
+        $def = $this->textDefinition([]);
+
+        $this->assertSame([], $this->collect($def, str_repeat('a', 256))['invalid']);
+        $this->assertSame(['code'], $this->collect($def, str_repeat('a', 257))['invalid']);
+        $this->assertSame(['code'], $this->collect($this->textDefinition(['maxLength' => 9999]), str_repeat('a', 257))['invalid']);
+        $this->assertStringContainsString('maxlength="256"', $this->render([$def]));
+    }
+
+    #[Test]
+    public function pattern_is_rendered_for_the_browser(): void
+    {
+        $html = $this->render([$this->textDefinition(['validationRegex' => ['pattern' => '[A-Z]{2}"\d+']])]);
+
+        $this->assertStringContainsString('data-pattern="[A-Z]{2}&quot;\d+"', $html);
+    }
+
+    #[Test]
+    public function numbers_that_are_not_plain_finite_decimals_are_invalid(): void
+    {
+        $def = $this->numberDefinition(['decimals' => 2]);
+
+        foreach (['1e999', '1e3', 'INF', 'NAN', '0x1A', '1' . str_repeat('0', 20)] as $input) {
+            $this->assertSame(['num'], $this->collect($def, $input)['invalid'], $input);
+        }
+        $this->assertSame(['num' => 1.5], $this->collect($def, '1,5')['values']);
+        $this->assertSame(['num' => -0.25], $this->collect($def, '-.25')['values']);
+    }
+
+    #[Test]
+    public function extra_decimals_are_rejected_like_cinode_does(): void
+    {
+        $this->assertSame(['num'], $this->collect($this->numberDefinition(['decimals' => 1]), '4.25')['invalid']);
+        $this->assertSame(['num' => 4.5], $this->collect($this->numberDefinition(['decimals' => 1]), '4.50')['values']);
+        $this->assertSame(['num'], $this->collect($this->numberDefinition(['decimals' => 0]), '42.5')['invalid']);
+        $this->assertSame(['num' => 42], $this->collect($this->numberDefinition(['decimals' => 0]), '42.0')['values']);
+        // Cinode treats a missing decimals setting as 0.
+        $this->assertSame(['num'], $this->collect($this->numberDefinition([]), '1.5')['invalid']);
+        $this->assertSame(['num' => 2], $this->collect($this->numberDefinition([]), '2')['values']);
+        $this->assertStringContainsString('step="1"', $this->render([$this->numberDefinition([])]));
+    }
+
+    #[Test]
+    public function rejected_submit_names_the_fields_and_why(): void
+    {
+        $this->fakeCinode();
+
+        $response = cinodeRecruitmentPost($this->makePostData([
+            'customFields' => json_encode(['shoeSize' => '12', 'notes' => 'ok']), // too small; skills missing
+        ]));
+
+        $this->assertSame(400, $response->status);
+        $this->assertSame(['shoeSize' => 'invalid', 'skills' => 'missing'], $response->data['fields']);
+    }
+
+    #[Test]
+    public function fields_render_label_and_invalid_message_for_the_browser(): void
+    {
+        ob_start();
+        cinode_recruitment_render_custom_fields([$this->candidateDefinitions()[3]], 1, 'Required field.', 'Check this <value>.');
+        $html = (string) ob_get_clean();
+
+        $this->assertStringContainsString('data-label="Notes"', $html);
+        $this->assertStringContainsString('cinode-custom-field-invalid', $html);
+        $this->assertStringContainsString('Check this &lt;value&gt;.', $html);
     }
 }

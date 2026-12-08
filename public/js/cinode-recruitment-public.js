@@ -62,6 +62,26 @@ jQuery(document).ready(function ($) {
       return value === null || value === undefined ? '' : String(value).trim();
     }
 
+    // Min, max, step and length come from the input's own attributes. The
+    // pattern is checked the way Cinode does: the whole value must match.
+    // A pattern the browser cannot compile is skipped, as Cinode does.
+    function customFieldIsValid(el) {
+      if (typeof el.checkValidity === 'function' && !el.checkValidity()) {
+        return false;
+      }
+      var pattern = $(el).attr('data-pattern');
+      if (!pattern) {
+        return true;
+      }
+      var regex;
+      try {
+        regex = new RegExp('^(?:' + pattern + ')$', 'u');
+      } catch (e) {
+        return true;
+      }
+      return regex.test(customFieldValue(el));
+    }
+
     // Collect subcontractor group IDs (checkboxes or single select).
     var subcontractorGroupIds = [];
     currentForm.find('input[name="subcontractorGroupIds[]"]:checked').each(function () {
@@ -204,14 +224,18 @@ jQuery(document).ready(function ($) {
         currentForm.find('.cinode-gender-required').hide();
       }
 
-      // Custom fields that are required in Cinode.
+      // Custom fields: required in Cinode, and values Cinode would refuse.
       customFieldInputs.each(function () {
-        var alert = $(this).closest('.cinode-custom-field-wrap').find('.cinode-custom-field-required');
-        if ($(this).data('required') === true && customFieldValue(this).length === 0) {
-          alert.show();
-          errorMessage.push(($(this).attr('data-field-name') || 'Custom field') + ' is required');
-        } else {
-          alert.hide();
+        var wrap = $(this).closest('.cinode-custom-field-wrap');
+        var label = $(this).attr('data-label') || $(this).attr('data-field-name') || 'Custom field';
+        var empty = customFieldValue(this).length === 0;
+        wrap.find('.cinode-custom-field-required, .cinode-custom-field-invalid').hide();
+        if (empty && $(this).attr('data-required') === 'true') {
+          wrap.find('.cinode-custom-field-required').show();
+          errorMessage.push(label + ' is required');
+        } else if (!empty && !customFieldIsValid(this)) {
+          wrap.find('.cinode-custom-field-invalid').show();
+          errorMessage.push(label + ' is invalid');
         }
       });
 
@@ -243,8 +267,21 @@ jQuery(document).ready(function ($) {
           }
         },
         // Non-2xx responses (400 for invalid custom fields, 415, 500)
-        // land here; without this the spinner would never stop.
-        error: function () {
+        // land here; without this the spinner would never stop. A 400
+        // names the custom fields Cinode would refuse, so mark them.
+        error: function (xhr) {
+          var fields = xhr && xhr.responseJSON && xhr.responseJSON.fields;
+          if (fields && typeof fields === 'object') {
+            currentForm.find('.cinode-custom-field').each(function () {
+              var reason = fields[$(this).attr('data-field-name')];
+              var wrap = $(this).closest('.cinode-custom-field-wrap');
+              if (reason === 'missing') {
+                wrap.find('.cinode-custom-field-required').show();
+              } else if (reason === 'invalid') {
+                wrap.find('.cinode-custom-field-invalid').show();
+              }
+            });
+          }
           showSubmitError(currentForm);
         },
       });

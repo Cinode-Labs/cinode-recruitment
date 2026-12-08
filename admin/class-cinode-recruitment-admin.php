@@ -145,8 +145,9 @@ function cinode_recruitment_sanitize_options($input)
 
 	// Custom fields shown in the form: field names only. Type, options and
 	// "required" are read from Cinode when the form is rendered and submitted.
-	foreach (array('option_candidate_custom_fields', 'option_subcontractor_custom_fields') as $cf_key) {
-		$input[$cf_key] = cinode_recruitment_sanitize_custom_field_names($input[$cf_key] ?? array());
+	foreach (array('candidate', 'subcontractor') as $cf_recipient) {
+		$cf_key         = cinode_recruitment_custom_field_option_key($cf_recipient);
+		$input[$cf_key] = cinode_recruitment_filter_custom_field_selection($cf_recipient, $input[$cf_key] ?? array());
 	}
 
 	return $input;
@@ -311,6 +312,26 @@ function cinode_recruitment_admin_render_custom_field_picker($recipient_type, $t
 					<input type="hidden" name="<?php echo esc_attr($input_name); ?>" value="<?php echo esc_attr($field_name); ?>" />
 				<?php endforeach; ?>
 			<?php else : ?>
+				<?php
+				$cf_error = cinode_recruitment_custom_field_definitions_error(cinode_recruitment_custom_field_entity_type($recipient_type));
+				if ($cf_error !== '') :
+				?>
+					<p class="cinode-notice cinode-notice--info">
+						<span class="dashicons dashicons-info-outline" aria-hidden="true"></span>
+						<?php esc_html_e( 'Cinode could not be reached, so these are the fields from the last successful load. The form uses them too until Cinode answers again.', 'cinode-recruitment' ); ?>
+						<br><?php esc_html_e( 'Cinode answered:', 'cinode-recruitment' ); ?> <code><?php echo esc_html($cf_error); ?></code>
+					</p>
+				<?php endif; ?>
+				<?php
+				$cf_not_shown = cinode_recruitment_required_custom_fields_not_shown($recipient_type, $selected);
+				if (!empty($cf_not_shown)) :
+				?>
+					<p class="cinode-notice cinode-notice--info">
+						<span class="dashicons dashicons-warning" aria-hidden="true"></span>
+						<?php esc_html_e( 'Some fields are required in Cinode but not shown in the form. Applicants from this form will have no value in them:', 'cinode-recruitment' ); ?>
+						<code><?php echo esc_html(implode(', ', $cf_not_shown)); ?></code>
+					</p>
+				<?php endif; ?>
 				<p><?php esc_html_e( 'Tick the fields to show in the form. A field that is required in Cinode is also required in the form.', 'cinode-recruitment' ); ?></p>
 				<fieldset>
 					<?php foreach ($definitions as $definition) :
@@ -320,20 +341,24 @@ function cinode_recruitment_admin_render_custom_field_picker($recipient_type, $t
 						}
 						$fillable = cinode_recruitment_custom_field_is_fillable($definition);
 						$type     = intval($definition['fieldType'] ?? 0);
+						$added    = cinode_recruitment_custom_field_added_by_cinode($recipient_type, $definition, $selected);
 					?>
 						<label style="display:block;margin-bottom:.4rem;">
 							<input
 								type="checkbox"
 								name="<?php echo esc_attr($input_name); ?>"
 								value="<?php echo esc_attr($field_name); ?>"
-								<?php checked(in_array($field_name, $selected, true)); ?>
-								<?php disabled(!$fillable); ?>
+								<?php checked($added || in_array($field_name, $selected, true)); ?>
+								<?php disabled(!$fillable || $added); ?>
 							/>
 							<?php echo esc_html(cinode_recruitment_custom_field_label($definition)); ?>
 							<code><?php echo esc_html($field_name); ?></code>
 							<span class="description">&mdash; <?php echo esc_html($type_labels[$type] ?? __( 'Unsupported type', 'cinode-recruitment' )); ?></span>
 							<?php if (cinode_recruitment_custom_field_is_required($definition)) : ?>
 								<strong><?php esc_html_e( 'Required in Cinode', 'cinode-recruitment' ); ?></strong>
+							<?php endif; ?>
+							<?php if ($added) : ?>
+								<em><?php esc_html_e( '(always shown while any other field is shown: Cinode does not accept a subcontractor without it)', 'cinode-recruitment' ); ?></em>
 							<?php endif; ?>
 							<?php if (!$fillable) : ?>
 								<em><?php esc_html_e( '(read-only or hidden in Cinode, cannot be shown)', 'cinode-recruitment' ); ?></em>
@@ -944,6 +969,7 @@ function cinode_recruitment_settings_page()
 						<tr><td><code>successful-submit-msg</code></td><td>Message shown to the applicant after a successful submission.</td></tr>
 						<tr><td><code>unsuccessful-submit-msg</code></td><td>Message shown when the submission fails.</td></tr>
 						<tr><td><code>requiredfield_msg</code></td><td>Generic message used for unfilled required fields.</td></tr>
+						<tr><td><code>invalidfield_msg</code></td><td>Message shown under a custom field whose value Cinode would not accept.</td></tr>
 						<tr><td><code>cv_required</code></td><td>Override the global CV-required setting: <code>"1"</code> = mandatory, <code>"0"</code> = optional.</td></tr>
 						<tr><td><code>parse_cv</code></td><td>Override the global parse-CV setting for candidate and subcontractor user profiles: <code>"1"</code> or <code>"0"</code>.</td></tr>
 						<tr><td><code>auto_subcontractor_group_ids</code></td><td>Override the global auto-join group IDs for this shortcode instance.</td></tr>
@@ -999,7 +1025,7 @@ function cinode_recruitment_settings_page()
 			</div>
 			<div class="inside">
 				<div class="cinode-code-block">
-					<code id="sc-full">[cinode recipient_type="candidate" formtitle="Apply now" pipelineId="0" pipelineStageId="0" recruitmentManagerId="0" teamId="0" companyAddressId="0" recruitmentSourceId="0" campaignCode="" currencyId="1" firstname_label="First Name" lastname_label="Last Name" email_label="Email" phone_label="Phone" message_label="Cover Letter" linkedin_label="LinkedIn Profile" location_label="Location" availableFrom_label="Available from" attachment_label="Upload CV" accept_label="I accept the Privacy Policy" privacy_url="https://example.com/privacy" privacy_error="Please accept the privacy policy to continue." submitbutton_label="Submit Application" cv_required="0" parse_cv="1" successful-submit-msg="Thank you! We will be in touch soon." unsuccessful-submit-msg="Something went wrong. Please try again." requiredfield_msg="This field is required."]</code>
+					<code id="sc-full">[cinode recipient_type="candidate" formtitle="Apply now" pipelineId="0" pipelineStageId="0" recruitmentManagerId="0" teamId="0" companyAddressId="0" recruitmentSourceId="0" campaignCode="" currencyId="1" firstname_label="First Name" lastname_label="Last Name" email_label="Email" phone_label="Phone" message_label="Cover Letter" linkedin_label="LinkedIn Profile" location_label="Location" availableFrom_label="Available from" attachment_label="Upload CV" accept_label="I accept the Privacy Policy" privacy_url="https://example.com/privacy" privacy_error="Please accept the privacy policy to continue." submitbutton_label="Submit Application" cv_required="0" parse_cv="1" successful-submit-msg="Thank you! We will be in touch soon." unsuccessful-submit-msg="Something went wrong. Please try again." requiredfield_msg="This field is required." invalidfield_msg="Please check this value."]</code>
 					<button type="button" class="button cinode-copy-btn" data-clipboard-target="#sc-full" aria-label="<?php esc_attr_e( 'Copy shortcode', 'cinode-recruitment' ); ?>">
 						<span class="dashicons dashicons-clipboard" aria-hidden="true"></span> <?php esc_html_e( 'Copy', 'cinode-recruitment' ); ?>
 					</button>
@@ -1013,7 +1039,7 @@ function cinode_recruitment_settings_page()
 			</div>
 			<div class="inside">
 				<div class="cinode-code-block">
-					<code id="sc-full-sub">[cinode recipient_type="subcontractor" formtitle="Join our network" firstname_label="First Name" lastname_label="Last Name" email_label="Email" phone_label="Phone" message_label="Cover Letter" linkedin_label="LinkedIn Profile" attachment_label="Upload CV" accept_label="I accept the Privacy Policy" privacy_url="https://example.com/privacy" privacy_error="Please accept the privacy policy to continue." submitbutton_label="Submit" cv_required="1" parse_cv="1" show_subcontractor_groups="1" subcontractor_group_ids="" subcontractor_group_selection="single" groups_label="Apply to group:" auto_subcontractor_group_ids="" gender_label="Gender" gender_option_male="Male" gender_option_female="Female" gender_option_other="Other / prefer not to say" successful-submit-msg="Thank you! We will be in touch soon." unsuccessful-submit-msg="Something went wrong. Please try again." requiredfield_msg="This field is required."]</code>
+					<code id="sc-full-sub">[cinode recipient_type="subcontractor" formtitle="Join our network" firstname_label="First Name" lastname_label="Last Name" email_label="Email" phone_label="Phone" message_label="Cover Letter" linkedin_label="LinkedIn Profile" attachment_label="Upload CV" accept_label="I accept the Privacy Policy" privacy_url="https://example.com/privacy" privacy_error="Please accept the privacy policy to continue." submitbutton_label="Submit" cv_required="1" parse_cv="1" show_subcontractor_groups="1" subcontractor_group_ids="" subcontractor_group_selection="single" groups_label="Apply to group:" auto_subcontractor_group_ids="" gender_label="Gender" gender_option_male="Male" gender_option_female="Female" gender_option_other="Other / prefer not to say" successful-submit-msg="Thank you! We will be in touch soon." unsuccessful-submit-msg="Something went wrong. Please try again." requiredfield_msg="This field is required." invalidfield_msg="Please check this value."]</code>
 					<button type="button" class="button cinode-copy-btn" data-clipboard-target="#sc-full-sub" aria-label="<?php esc_attr_e( 'Copy shortcode', 'cinode-recruitment' ); ?>">
 						<span class="dashicons dashicons-clipboard" aria-hidden="true"></span> <?php esc_html_e( 'Copy', 'cinode-recruitment' ); ?>
 					</button>

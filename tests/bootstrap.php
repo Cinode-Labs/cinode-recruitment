@@ -61,6 +61,13 @@ if (!function_exists('get_option')) {
     }
 }
 
+if (!function_exists('update_option')) {
+    function update_option($key, $value, $autoload = null) {
+        $GLOBALS['__wp_options'][$key] = $value;
+        return true;
+    }
+}
+
 /* ---- HTTP transport layer ---- */
 
 /**
