@@ -42,7 +42,7 @@ textarea {
     height: 3em;
 }
 
-#submit {width: 100%;}
+.cinode-form input[type=submit] {width: 100%;}
 
 .block, .header.header-icon {
     margin-bottom: 5px;

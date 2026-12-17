@@ -141,17 +141,16 @@ class CustomFieldsTest extends TestCase
         return array_values(array_filter($this->httpLog, fn ($r) => str_ends_with($r['url'], $suffix)));
     }
 
-    private function makePostData(array $overrides = []): FakeWPRestRequest
+    private function makePostData(array $overrides = [], string $recipientType = 'candidate'): FakeWPRestRequest
     {
         return new FakeWPRestRequest(array_merge([
             'firstName'   => 'Jane',
             'lastName'    => 'Doe',
             'email'       => 'jane@example.com',
-            'phone'       => '555-1234',
-            'description' => 'Hello',
-            'linkedInUrl' => 'https://linkedin.com/in/jane',
-            'state'       => '0',
-            'currencyId'  => '1',
+            'phone'       => '',
+            'description' => '',
+            'linkedInUrl' => '',
+            'formConfig'  => cinode_recruitment_sign_form_config(['recipientType' => $recipientType, 'currencyId' => 1]),
         ], $overrides));
     }
 
@@ -595,9 +594,8 @@ class CustomFieldsTest extends TestCase
         $this->fakeCinode(201, ['id' => 9, 'companyUserId' => 77]);
 
         $response = cinodeRecruitmentPost($this->makePostData([
-            'recipient_type' => 'subcontractor',
             'customFields'   => json_encode(['vatNumber' => 'SE123', 'shoeSize' => '42']),
-        ]));
+        ], 'subcontractor'));
 
         $this->assertSame(201, $response->status);
 
@@ -613,7 +611,7 @@ class CustomFieldsTest extends TestCase
     {
         $this->fakeCinode();
 
-        $response = cinodeRecruitmentPost($this->makePostData(['recipient_type' => 'subcontractor']));
+        $response = cinodeRecruitmentPost($this->makePostData([], 'subcontractor'));
 
         $this->assertSame(400, $response->status);
         $this->assertCount(0, $this->requestsTo('/companies/42/subcontractors'));
@@ -767,5 +765,30 @@ class CustomFieldsTest extends TestCase
         $this->assertStringContainsString('data-label="Notes"', $html);
         $this->assertStringContainsString('cinode-custom-field-invalid', $html);
         $this->assertStringContainsString('Check this &lt;value&gt;.', $html);
+    }
+
+    /** Attributes of the settings page checkbox for a field. */
+    private function pickerCheckbox(string $fieldName, array $selected): string
+    {
+        $this->fakeCinode();
+        $options = ['option_subcontractor_custom_fields' => $selected] + $GLOBALS['__wp_options']['cinode_recruitment_options'];
+        ob_start();
+        cinode_recruitment_admin_render_custom_field_picker('subcontractor', 'Subcontractor form', $options, true);
+        $html = ob_get_clean();
+        $this->assertSame(1, preg_match('/<input[^>]*value="' . $fieldName . '"[^>]*>/', $html, $m));
+        return $m[0];
+    }
+
+    #[Test]
+    public function ticked_required_field_survives_the_next_save(): void
+    {
+        $required = array_values(array_filter($this->subcontractorDefinitions(), 'cinode_recruitment_custom_field_is_required'))[0]['fieldName'];
+
+        $ticked = $this->pickerCheckbox($required, [$required]);
+        $this->assertStringContainsString('checked', $ticked);
+        $this->assertStringNotContainsString('disabled', $ticked);
+
+        // Not ticked, but shown because another field is: locked.
+        $this->assertStringContainsString('disabled', $this->pickerCheckbox($required, ['someOther']));
     }
 }

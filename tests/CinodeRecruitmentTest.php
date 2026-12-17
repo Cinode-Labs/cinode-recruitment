@@ -38,6 +38,7 @@ class CinodeRecruitmentTest extends TestCase
 
         $GLOBALS['__wp_transients'] = [];
         $GLOBALS['__wp_mail_log'] = [];
+        $GLOBALS['__wp_filters'] = [];
     }
 
     protected function tearDown(): void
@@ -707,7 +708,8 @@ class CinodeRecruitmentTest extends TestCase
      * 6. WP_Error handling in candidate/subcontractor post flows
      * ================================================================*/
 
-    private function makePostData(array $overrides = []): FakeWPRestRequest
+    /** A request from a form rendered with $config; $overrides are visitor-supplied values. */
+    private function makePostData(array $overrides = [], array $config = [], array $files = []): FakeWPRestRequest
     {
         return new FakeWPRestRequest(array_merge([
             'firstName'   => 'Jane',
@@ -716,13 +718,26 @@ class CinodeRecruitmentTest extends TestCase
             'phone'       => '555-1234',
             'description' => 'Hello',
             'linkedInUrl' => 'https://linkedin.com/in/jane',
-            'state'       => '0',
-            'currencyId'  => '1',
-        ], $overrides));
+            'formConfig'  => cinode_recruitment_sign_form_config(array_merge(['currencyId' => 1], $config)),
+        ], $overrides), $files);
+    }
+
+    /** Validated applicant data, as the submit handler passes it on. */
+    private function makeApplicant(array $overrides = []): array
+    {
+        return array_merge([
+            'firstName'   => 'Jane',
+            'lastName'    => 'Doe',
+            'email'       => 'jane@example.com',
+            'phone'       => '555-1234',
+            'description' => 'Hello',
+            'linkedInUrl' => 'https://linkedin.com/in/jane',
+            'currencyId'  => 1,
+        ], $overrides);
     }
 
     #[Test]
-    public function candidate_post_returns_500_on_wp_error(): void
+    public function candidate_post_returns_502_on_wp_error(): void
     {
         $this->fakeHttpError('http_request_failed', 'DNS resolution failed');
 
@@ -731,7 +746,7 @@ class CinodeRecruitmentTest extends TestCase
         $logged = $this->captureErrorLog(function () use ($request) {
             $response = cinodeRecruitmentPost($request);
             $this->assertInstanceOf(WP_REST_Response::class, $response);
-            $this->assertSame(500, $response->status);
+            $this->assertSame(502, $response->status);
         });
 
         $this->assertStringContainsString('candidate create failed', $logged);
@@ -739,11 +754,11 @@ class CinodeRecruitmentTest extends TestCase
     }
 
     #[Test]
-    public function subcontractor_post_returns_500_on_wp_error(): void
+    public function subcontractor_post_returns_502_on_wp_error(): void
     {
         $this->fakeHttpError('http_request_failed', 'SSL handshake failed');
 
-        $request = $this->makePostData(['recipient_type' => 'subcontractor']);
+        $request = $this->makeApplicant();
         $options = $GLOBALS['__wp_options']['cinode_recruitment_options'];
 
         $logged = $this->captureErrorLog(function () use ($request, $options) {
@@ -751,7 +766,7 @@ class CinodeRecruitmentTest extends TestCase
                 $request, '42', 'test-token', $options
             );
             $this->assertInstanceOf(WP_REST_Response::class, $response);
-            $this->assertSame(500, $response->status);
+            $this->assertSame(502, $response->status);
         });
 
         $this->assertStringContainsString('subcontractor create failed', $logged);
@@ -805,13 +820,13 @@ class CinodeRecruitmentTest extends TestCase
     {
         $this->fakeHttp(201, ['id' => 5]);
 
-        $request = $this->makePostData([
-            'pipelineId'           => '3',
-            'pipelineStageId'      => '0',
-            'recruitmentManagerId' => '7',
-            'teamId'               => '0',
-            'companyAddressId'     => '2',
-            'recruitmentSourceId'  => '9',
+        $request = $this->makePostData([], [
+            'pipelineId'           => 3,
+            'pipelineStageId'      => 0,
+            'recruitmentManagerId' => 7,
+            'teamId'               => 0,
+            'companyAddressId'     => 2,
+            'recruitmentSourceId'  => 9,
         ]);
         cinodeRecruitmentPost($request);
 
@@ -829,10 +844,10 @@ class CinodeRecruitmentTest extends TestCase
     {
         $this->fakeHttp(201, ['id' => 5]);
 
-        $request = $this->makePostData([
-            'availableFrom' => '2025-06-01',
-            'campaignCode'  => 'SUMMER25',
-        ]);
+        $request = $this->makePostData(
+            ['availableFrom' => '2025-06-01'],
+            ['availableFrom' => true, 'campaignCode' => 'SUMMER25']
+        );
         cinodeRecruitmentPost($request);
 
         $body = json_decode($this->httpLog[0]['args']['body'], true);
@@ -874,23 +889,22 @@ class CinodeRecruitmentTest extends TestCase
         $request = $this->makePostData();
         $response = cinodeRecruitmentPost($request);
 
-        $this->assertSame(400, $response->status);
+        $this->assertSame(502, $response->status);
         $this->assertEmpty($GLOBALS['__wp_mail_log']);
     }
 
     #[Test]
-    public function candidate_post_returns_415_for_invalid_cv(): void
+    public function candidate_post_rejects_a_file_that_was_not_uploaded(): void
     {
-        // is_uploaded_file() returns false in test context → CV validation fails
-        $request = new FakeWPRestRequest(
-            ['firstName' => 'Jane', 'lastName' => 'Doe', 'email' => 'jane@example.com'],
-            ['files' => ['tmp_name' => '/tmp/fake.pdf', 'name' => 'test.pdf']]
-        );
+        $this->fakeHttp(201, ['id' => 5]);
+        // is_uploaded_file() returns false in test context
+        $request = $this->makePostData([], [], [
+            'files' => ['tmp_name' => '/tmp/fake.pdf', 'name' => 'test.pdf', 'error' => UPLOAD_ERR_OK],
+        ]);
 
         $response = cinodeRecruitmentPost($request);
 
-        $this->assertInstanceOf(WP_REST_Response::class, $response);
-        $this->assertSame(415, $response->status);
+        $this->assertSame(400, $response->status);
         $this->assertEmpty($this->httpLog);
     }
 
@@ -902,7 +916,7 @@ class CinodeRecruitmentTest extends TestCase
             [200], // welcome email
         ]);
 
-        $request = $this->makePostData(['recipient_type' => 'subcontractor']);
+        $request = $this->makePostData([], ['recipientType' => 'subcontractor']);
         cinodeRecruitmentPost($request);
 
         $this->assertStringContainsString('/subcontractors', $this->httpLog[0]['url']);
@@ -921,7 +935,7 @@ class CinodeRecruitmentTest extends TestCase
             [200], // welcome email
         ]);
 
-        $request = $this->makePostData();
+        $request = $this->makeApplicant();
         $options = $GLOBALS['__wp_options']['cinode_recruitment_options'];
 
         $response = cinode_recruitment_create_subcontractor($request, '42', 'test-token', $options);
@@ -950,7 +964,7 @@ class CinodeRecruitmentTest extends TestCase
             [200], // welcome email
         ]);
 
-        $request = $this->makePostData();
+        $request = $this->makeApplicant();
         $options = $GLOBALS['__wp_options']['cinode_recruitment_options'];
         unset($options['option_subcontractor_default_language_id']);
 
@@ -968,7 +982,7 @@ class CinodeRecruitmentTest extends TestCase
             [200], // welcome email
         ]);
 
-        $request = $this->makePostData();
+        $request = $this->makeApplicant();
         $options = $GLOBALS['__wp_options']['cinode_recruitment_options'];
 
         cinode_recruitment_create_subcontractor($request, '42', 'test-token', $options);
@@ -986,7 +1000,7 @@ class CinodeRecruitmentTest extends TestCase
     }
 
     #[Test]
-    public function subcontractor_success_adds_to_groups_from_csv(): void
+    public function subcontractor_success_adds_to_groups(): void
     {
         $this->fakeHttpSequence([
             [201, ['id' => 10, 'companyUserId' => 20]],
@@ -995,7 +1009,7 @@ class CinodeRecruitmentTest extends TestCase
             [200], // welcome email
         ]);
 
-        $request = $this->makePostData(['subcontractorGroupIds' => '5,8']);
+        $request = $this->makeApplicant(['groupIds' => [5, 8]]);
         $options = $GLOBALS['__wp_options']['cinode_recruitment_options'];
 
         cinode_recruitment_create_subcontractor($request, '42', 'test-token', $options);
@@ -1010,51 +1024,16 @@ class CinodeRecruitmentTest extends TestCase
     }
 
     #[Test]
-    public function subcontractor_success_adds_to_groups_from_array(): void
-    {
-        $this->fakeHttpSequence([
-            [201, ['id' => 10, 'companyUserId' => 20]],
-            [200], // group 3
-            [200], // welcome email
-        ]);
-
-        $request = $this->makePostData(['subcontractorGroupIds' => [3]]);
-        $options = $GLOBALS['__wp_options']['cinode_recruitment_options'];
-
-        cinode_recruitment_create_subcontractor($request, '42', 'test-token', $options);
-
-        $this->assertCount(3, $this->httpLog);
-        $this->assertStringContainsString('/groups/3/members', $this->httpLog[1]['url']);
-    }
-
-    #[Test]
-    public function subcontractor_skips_zero_group_ids(): void
-    {
-        $this->fakeHttpSequence([
-            [201, ['id' => 10, 'companyUserId' => 20]],
-            [200], // welcome email
-        ]);
-
-        $request = $this->makePostData(['subcontractorGroupIds' => '0,0']);
-        $options = $GLOBALS['__wp_options']['cinode_recruitment_options'];
-
-        cinode_recruitment_create_subcontractor($request, '42', 'test-token', $options);
-
-        // Only create + welcome email; no group calls
-        $this->assertCount(2, $this->httpLog);
-    }
-
-    #[Test]
     public function subcontractor_non_201_skips_emails_and_groups(): void
     {
         $this->fakeHttp(400);
 
-        $request = $this->makePostData(['subcontractorGroupIds' => '5']);
+        $request = $this->makeApplicant(['groupIds' => [5]]);
         $options = $GLOBALS['__wp_options']['cinode_recruitment_options'];
 
         $response = cinode_recruitment_create_subcontractor($request, '42', 'test-token', $options);
 
-        $this->assertSame(400, $response->status);
+        $this->assertSame(502, $response->status);
         $this->assertCount(1, $this->httpLog);
         $this->assertEmpty($GLOBALS['__wp_mail_log']);
     }
@@ -1098,45 +1077,38 @@ class CinodeRecruitmentTest extends TestCase
     }
 
     /* ==================================================================
-     * 10. cinode_recruitment_uploaded_cv_is_valid()
+     * 10. cinode_recruitment_get_validated_file()
      * ================================================================*/
 
-    #[Test]
-    public function cv_valid_returns_true_when_no_files(): void
+    private function validateFile(array $files)
     {
-        $request = new FakeWPRestRequest([], []);
-        $this->assertTrue(cinode_recruitment_uploaded_cv_is_valid($request));
+        return cinode_recruitment_get_validated_file(new FakeWPRestRequest([], $files));
     }
 
     #[Test]
-    public function cv_valid_returns_true_when_files_key_empty(): void
+    public function no_file_is_valid(): void
     {
-        $request = new FakeWPRestRequest([], ['files' => []]);
-        $this->assertTrue(cinode_recruitment_uploaded_cv_is_valid($request));
+        $this->assertNull($this->validateFile([]));
+        $this->assertNull($this->validateFile(['files' => ['name' => '', 'error' => UPLOAD_ERR_NO_FILE]]));
     }
 
     #[Test]
-    public function cv_valid_returns_false_when_missing_tmp_name(): void
+    public function too_large_file_returns_413(): void
     {
-        $request = new FakeWPRestRequest([], ['files' => ['name' => 'test.pdf']]);
-        $this->assertFalse(cinode_recruitment_uploaded_cv_is_valid($request));
+        $result = $this->validateFile(['files' => ['name' => 'cv.pdf', 'error' => UPLOAD_ERR_INI_SIZE]]);
+        $this->assertSame(413, $result->get_error_data());
     }
 
     #[Test]
-    public function cv_valid_returns_false_when_missing_name(): void
+    public function malformed_uploads_return_400(): void
     {
-        $request = new FakeWPRestRequest([], ['files' => ['tmp_name' => '/tmp/x.pdf']]);
-        $this->assertFalse(cinode_recruitment_uploaded_cv_is_valid($request));
-    }
-
-    #[Test]
-    public function cv_valid_returns_false_for_non_uploaded_file(): void
-    {
-        // is_uploaded_file() always returns false in test context
-        $request = new FakeWPRestRequest([], [
-            'files' => ['tmp_name' => '/tmp/fake.pdf', 'name' => 'resume.pdf'],
-        ]);
-        $this->assertFalse(cinode_recruitment_uploaded_cv_is_valid($request));
+        foreach ([
+            ['other' => ['name' => 'cv.pdf', 'error' => UPLOAD_ERR_OK]],
+            ['files' => ['name' => ['a.pdf', 'b.pdf'], 'error' => [0, 0]]],
+            ['files' => ['name' => 'cv.pdf', 'tmp_name' => '/tmp/fake.pdf', 'error' => UPLOAD_ERR_OK]],
+        ] as $files) {
+            $this->assertSame(400, $this->validateFile($files)->get_error_data());
+        }
     }
 
     /* ==================================================================
@@ -1195,12 +1167,9 @@ class CinodeRecruitmentTest extends TestCase
      * ================================================================*/
 
     #[Test]
-    public function boundary_returns_64_char_alphanumeric_string(): void
+    public function boundary_is_alphanumeric_and_fits_the_mime_limit(): void
     {
-        $boundary = cinode_recruitment_boundary();
-
-        $this->assertSame(64, strlen($boundary));
-        $this->assertMatchesRegularExpression('/^[a-zA-Z0-9]+$/', $boundary);
+        $this->assertMatchesRegularExpression('/^[a-zA-Z0-9]{32,70}$/', cinode_recruitment_boundary());
     }
 
     #[Test]
@@ -1210,5 +1179,189 @@ class CinodeRecruitmentTest extends TestCase
         $b = cinode_recruitment_boundary();
 
         $this->assertNotSame($a, $b);
+    }
+
+    /* ==================================================================
+     * 13. The public request cannot choose what the form did not offer
+     * ================================================================*/
+
+    #[Test]
+    public function unsigned_or_tampered_config_is_rejected(): void
+    {
+        $this->fakeHttp(201, ['id' => 5]);
+        $valid = cinode_recruitment_sign_form_config(['recipientType' => 'candidate']);
+        $forged = base64_encode('{"recipientType":"subcontractor"}') . '.' . explode('.', $valid)[1];
+
+        foreach ([null, '', 'abc', $forged] as $config) {
+            $GLOBALS['__wp_transients'] = [];
+            $this->assertSame(400, cinodeRecruitmentPost($this->makePostData(['formConfig' => $config]))->status);
+        }
+        $this->assertEmpty($this->httpLog);
+    }
+
+    #[Test]
+    public function request_values_do_not_override_the_signed_config(): void
+    {
+        $this->fakeHttp(201, ['id' => 5, 'companyUserId' => 9]);
+
+        cinodeRecruitmentPost($this->makePostData([
+            'recipient_type'        => 'subcontractor',
+            'parse_cv'              => '1',
+            'subcontractorGroupIds' => ['77'],
+            'pipelineId'            => '3',
+            'teamId'                => '4',
+            'companyAddressId'      => '8',
+            'currencyId'            => '9',
+        ]));
+
+        $this->assertCount(1, $this->httpLog);
+        $this->assertStringEndsWith('/candidates', $this->httpLog[0]['url']);
+        $body = json_decode($this->httpLog[0]['args']['body'], true);
+        $this->assertSame(1, $body['currencyId']);
+        foreach (['pipelineId', 'teamId', 'companyAddressId'] as $key) {
+            $this->assertArrayNotHasKey($key, $body);
+        }
+    }
+
+    #[Test]
+    public function group_choice_is_limited_to_what_the_form_offers(): void
+    {
+        $form = ['groupSelect' => true, 'groupMultiple' => true, 'groupIds' => [5, 8], 'autoGroupIds' => [2]];
+
+        $this->assertSame([5, 2], cinode_recruitment_resolve_group_ids($form, ['5', '77', '0', '-1']));
+        $this->assertSame([5, 2], cinode_recruitment_resolve_group_ids(['groupMultiple' => false] + $form, ['5', '8']));
+        $this->assertSame([77, 2], cinode_recruitment_resolve_group_ids(['groupIds' => []] + $form, ['77']));
+        $this->assertSame([2], cinode_recruitment_resolve_group_ids(['groupSelect' => false] + $form, ['5']));
+    }
+
+    #[Test]
+    public function selected_pipeline_must_be_configured(): void
+    {
+        $config = ['pipelines' => [['id' => 3, 'stageId' => 30]]];
+
+        $this->assertSame(30, cinode_recruitment_resolve_candidate_routing($config, '3')['pipelineStageId']);
+        $this->assertSame(0, cinode_recruitment_resolve_candidate_routing($config, '4')['pipelineId']);
+    }
+
+    #[Test]
+    public function rate_limit_blocks_the_sixth_request(): void
+    {
+        $this->fakeHttp(201, ['id' => 5]);
+        for ($i = 0; $i < 5; $i++) {
+            $this->assertSame(201, cinodeRecruitmentPost($this->makePostData())->status);
+        }
+        $this->assertSame(429, cinodeRecruitmentPost($this->makePostData())->status);
+    }
+
+    #[Test]
+    public function invalid_applicant_or_missing_required_cv_returns_400(): void
+    {
+        $this->fakeHttp(201, ['id' => 5]);
+
+        $this->assertSame(400, cinodeRecruitmentPost($this->makePostData(['email' => 'a@b.se, c@d.se']))->status);
+        $this->assertSame(400, cinodeRecruitmentPost($this->makePostData(['firstName' => ' ']))->status);
+        $this->assertSame(400, cinodeRecruitmentPost($this->makePostData([], ['cvRequired' => true]))->status);
+        $this->assertEmpty($this->httpLog);
+    }
+
+    /* ==================================================================
+     * 14. Files, subcontractor fields and the rendered form
+     * ================================================================*/
+
+    private function withTempFile(callable $fn): void
+    {
+        $path = tempnam(sys_get_temp_dir(), 'cv_');
+        file_put_contents($path, 'CV-CONTENT');
+        try {
+            $fn(['tmp_name' => $path, 'name' => 'cv.pdf', 'type' => 'application/pdf']);
+        } finally {
+            unlink($path);
+        }
+    }
+
+    #[Test]
+    public function candidate_cv_is_imported_and_attached(): void
+    {
+        $this->fakeHttp(201, ['id' => 5, 'companyUserId' => 9]);
+
+        $this->withTempFile(function (array $file) {
+            cinode_recruitment_create_candidate($this->makeApplicant(), 42, 'test-token', $file, true);
+        });
+
+        $base = 'https://api.cinode.app/v0.1/companies/42/';
+        $this->assertSame(
+            [$base . 'candidates', $base . 'candidates/5/user', $base . 'users/9/profile/import', $base . 'candidates/5/attachments'],
+            array_column($this->httpLog, 'url')
+        );
+        $this->assertStringContainsString('CV-CONTENT', $this->httpLog[2]['args']['body']);
+        $this->assertStringContainsString('CV-CONTENT', $this->httpLog[3]['args']['body']);
+        foreach ($this->httpLog as $request) {
+            $this->assertGreaterThanOrEqual(20, $request['args']['timeout']);
+        }
+    }
+
+    #[Test]
+    public function subcontractor_gets_linkedin_address_and_cv(): void
+    {
+        $this->fakeHttp(201, ['id' => 10, 'companyUserId' => 20]);
+
+        $this->withTempFile(function (array $file) {
+            cinode_recruitment_create_subcontractor($this->makeApplicant(['companyAddressId' => 7]), 42, 'test-token', [], $file, false);
+        });
+
+        $body = json_decode($this->httpLog[0]['args']['body'], true);
+        $this->assertSame('https://linkedin.com/in/jane', $body['linkedIn']);
+        $this->assertSame(7, $body['companyAddressId']);
+        $this->assertStringEndsWith('/subcontractors/10/attachments', $this->httpLog[1]['url']);
+    }
+
+    #[Test]
+    public function rendered_form_carries_a_config_the_handler_accepts(): void
+    {
+        $this->fakeHttp(200);
+
+        $html = cinode_recruitment_shortcode([
+            'recipient_type' => 'subcontractor',
+            'auto_subcontractor_group_ids' => '12,34',
+            'cv_required' => '1',
+            'availablefrom_label' => 'From',
+        ]);
+
+        $this->assertSame(1, preg_match('/data-cinode-config="([^"]+)"/', $html, $m));
+        $config = cinode_recruitment_read_form_config(html_entity_decode($m[1]));
+        $this->assertSame('subcontractor', $config['recipientType']);
+        $this->assertSame([12, 34], $config['autoGroupIds']);
+        $this->assertTrue($config['cvRequired']);
+        // The subcontractor API cannot store these, so they are not asked for.
+        $this->assertStringNotContainsString('name="Description"', $html);
+        $this->assertStringNotContainsString('name="availableFrom"', $html);
+    }
+
+    #[Test]
+    public function pipeline_options_are_escaped(): void
+    {
+        $this->fakeHttp(200);
+
+        $html = cinode_recruitment_shortcode(['multiplepipelines' => '3:<b>x</b>,"><i>:y']);
+
+        $this->assertStringNotContainsString('<b>', $html);
+        $this->assertStringNotContainsString('<i>', $html);
+    }
+
+    /* ==================================================================
+     * 15. Settings
+     * ================================================================*/
+
+    #[Test]
+    public function saving_settings_keeps_the_token_and_the_default_language(): void
+    {
+        foreach (['', '***'] as $submitted) {
+            $saved = cinode_recruitment_sanitize_options(['option_companyId' => '42', 'option_apiKey' => $submitted]);
+            $this->assertSame('test-token', $saved['option_apiKey']);
+            $this->assertSame(714, $saved['option_subcontractor_default_language_id']);
+        }
+
+        $saved = cinode_recruitment_sanitize_options(['option_companyId' => '42', 'option_apiKey' => 'new']);
+        $this->assertSame('new', $saved['option_apiKey']);
     }
 }
