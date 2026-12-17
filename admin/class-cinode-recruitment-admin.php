@@ -111,11 +111,12 @@ function cinode_recruitment_sanitize_options($input)
 
 	$input['option_companyId'] = sanitize_text_field($input['option_companyId'] ?? '');
 
-	// Preserve the existing API key when the masked placeholder '***' is submitted.
-	if (isset($input['option_apiKey']) && $input['option_apiKey'] === '***') {
+	// Keep the existing API key when the masked placeholder '***' or an empty
+	// value is submitted. The field is empty whenever the token check fails,
+	// also when Cinode is only temporarily down.
+	$input['option_apiKey'] = sanitize_text_field($input['option_apiKey'] ?? '');
+	if ($input['option_apiKey'] === '***' || $input['option_apiKey'] === '') {
 		$input['option_apiKey'] = $existing['option_apiKey'] ?? '';
-	} else {
-		$input['option_apiKey'] = sanitize_text_field($input['option_apiKey'] ?? '');
 	}
 
 	$input['option_show_subcontractor_groups']         = isset($input['option_show_subcontractor_groups']) ? 1 : 0;
@@ -128,7 +129,7 @@ function cinode_recruitment_sanitize_options($input)
 	$allowed_selections                                = array('single', 'multiple');
 	$raw_selection                                     = $input['option_subcontractor_group_selection'] ?? 'single';
 	$input['option_subcontractor_group_selection']     = in_array($raw_selection, $allowed_selections, true) ? $raw_selection : 'single';
-	$input['option_subcontractor_default_language_id'] = intval($input['option_subcontractor_default_language_id'] ?? 1);
+	$input['option_subcontractor_default_language_id'] = cinode_recruitment_default_language_id($input);
 	$input['option_default_candidate_pipeline_id']     = intval($input['option_default_candidate_pipeline_id'] ?? 0);
 	$input['option_default_candidate_pipeline_stage_id'] = intval($input['option_default_candidate_pipeline_stage_id'] ?? 0);
 	if ($input['option_default_candidate_pipeline_id'] <= 0) {
@@ -277,7 +278,7 @@ function cinode_recruitment_settings_page()
 	$all_candidate_pipelines = $api_valid ? cinode_recruitment_admin_fetch_candidate_pipelines() : array();
 	$selected_group_ids = array_filter(array_map('intval', explode(',', $cinode_opts['option_subcontractor_group_ids'] ?? '')));
 	$selected_auto_ids  = array_filter(array_map('intval', explode(',', $cinode_opts['option_auto_subcontractor_group_ids'] ?? '')));
-	$selected_lang_id   = intval($cinode_opts['option_subcontractor_default_language_id'] ?? 1);
+	$selected_lang_id   = cinode_recruitment_default_language_id($cinode_opts);
 	$selected_candidate_pipeline_id = intval($cinode_opts['option_default_candidate_pipeline_id'] ?? 0);
 	$selected_candidate_stage_id    = intval($cinode_opts['option_default_candidate_pipeline_stage_id'] ?? 0);
 
@@ -813,12 +814,12 @@ function cinode_recruitment_settings_page()
 						<tr><td><code>lastname_label</code></td><td>&mdash;</td><td>Label for the last name field.</td></tr>
 						<tr><td><code>email_label</code></td><td>&mdash;</td><td>Label for the email address field.</td></tr>
 						<tr><td><code>phone_label</code></td><td>&mdash;</td><td>Label for the phone number field.</td></tr>
-						<tr><td><code>message_label</code></td><td>&mdash;</td><td>Label for the message / cover letter field.</td></tr>
+						<tr><td><code>message_label</code></td><td>&mdash;</td><td>Label for the message / cover letter field (candidate mode only).</td></tr>
 						<tr><td><code>linkedin_label</code></td><td>&mdash;</td><td>Label for the LinkedIn profile URL field.</td></tr>
 						<tr><td><code>location_label</code></td><td>&#10003; set to <code>""</code></td><td>Label for the location field. Leave empty to hide the field.</td></tr>
 						<tr><td><code>attachment_label</code></td><td>&mdash;</td><td>Label for the file upload / CV field.</td></tr>
 						<tr><td><code>accept_label</code></td><td>&mdash;</td><td>Label for the GDPR / privacy acceptance checkbox.</td></tr>
-						<tr><td><code>availableFrom_label</code></td><td>&#10003; omit to hide</td><td>Label for the &ldquo;available from&rdquo; date field. The field is hidden unless this attribute is present.</td></tr>
+						<tr><td><code>availableFrom_label</code></td><td>&#10003; omit to hide</td><td>Label for the &ldquo;available from&rdquo; date field. The field is hidden unless this attribute is present (candidate mode only).</td></tr>
 						<tr><td><code>submitbutton_label</code></td><td>&mdash;</td><td>Text shown on the submit button.</td></tr>
 						<tr><td><code>groups_label</code></td><td>&mdash;</td><td>Label for the subcontractor group selector (subcontractor mode only).</td></tr>
 						<tr><td><code>gender_label</code></td><td>&mdash;</td><td>Label for the gender field (subcontractor mode only).</td></tr>
@@ -845,6 +846,7 @@ function cinode_recruitment_settings_page()
 						<tr><td><code>successful-submit-msg</code></td><td>Message shown to the applicant after a successful submission.</td></tr>
 						<tr><td><code>unsuccessful-submit-msg</code></td><td>Message shown when the submission fails.</td></tr>
 						<tr><td><code>requiredfield_msg</code></td><td>Generic message used for unfilled required fields.</td></tr>
+						<tr><td><code>invalidfile_msg</code></td><td>Message shown when the attached file has the wrong type or is too large. <code>%s</code> is replaced with the size limit in MB.</td></tr>
 						<tr><td><code>cv_required</code></td><td>Override the global CV-required setting: <code>"1"</code> = mandatory, <code>"0"</code> = optional.</td></tr>
 						<tr><td><code>parse_cv</code></td><td>Override the global parse-CV setting for candidate and subcontractor user profiles: <code>"1"</code> or <code>"0"</code>.</td></tr>
 						<tr><td><code>auto_subcontractor_group_ids</code></td><td>Override the global auto-join group IDs for this shortcode instance.</td></tr>
@@ -914,7 +916,7 @@ function cinode_recruitment_settings_page()
 			</div>
 			<div class="inside">
 				<div class="cinode-code-block">
-					<code id="sc-full-sub">[cinode recipient_type="subcontractor" formtitle="Join our network" firstname_label="First Name" lastname_label="Last Name" email_label="Email" phone_label="Phone" message_label="Cover Letter" linkedin_label="LinkedIn Profile" attachment_label="Upload CV" accept_label="I accept the Privacy Policy" privacy_url="https://example.com/privacy" privacy_error="Please accept the privacy policy to continue." submitbutton_label="Submit" cv_required="1" parse_cv="1" show_subcontractor_groups="1" subcontractor_group_ids="" subcontractor_group_selection="single" groups_label="Apply to group:" auto_subcontractor_group_ids="" gender_label="Gender" gender_option_male="Male" gender_option_female="Female" gender_option_other="Other / prefer not to say" successful-submit-msg="Thank you! We will be in touch soon." unsuccessful-submit-msg="Something went wrong. Please try again." requiredfield_msg="This field is required."]</code>
+					<code id="sc-full-sub">[cinode recipient_type="subcontractor" formtitle="Join our network" firstname_label="First Name" lastname_label="Last Name" email_label="Email" phone_label="Phone" linkedin_label="LinkedIn Profile" attachment_label="Upload CV" accept_label="I accept the Privacy Policy" privacy_url="https://example.com/privacy" privacy_error="Please accept the privacy policy to continue." submitbutton_label="Submit" cv_required="1" parse_cv="1" show_subcontractor_groups="1" subcontractor_group_ids="" subcontractor_group_selection="single" groups_label="Apply to group:" auto_subcontractor_group_ids="" gender_label="Gender" gender_option_male="Male" gender_option_female="Female" gender_option_other="Other / prefer not to say" successful-submit-msg="Thank you! We will be in touch soon." unsuccessful-submit-msg="Something went wrong. Please try again." requiredfield_msg="This field is required."]</code>
 					<button type="button" class="button cinode-copy-btn" data-clipboard-target="#sc-full-sub" aria-label="<?php esc_attr_e( 'Copy shortcode', 'cinode-recruitment' ); ?>">
 						<span class="dashicons dashicons-clipboard" aria-hidden="true"></span> <?php esc_html_e( 'Copy', 'cinode-recruitment' ); ?>
 					</button>
@@ -935,12 +937,17 @@ function cinode_recruitment_settings_page()
 			</div>
 			<div class="inside">
 				<p><?php esc_html_e( 'Protect your recruitment form from spam submissions using Google reCAPTCHA.', 'cinode-recruitment' ); ?></p>
+				<?php if (cinode_recruitment_captcha_enabled()) : ?>
+					<p><span style="color:green; font-weight:bold;"><?php esc_html_e( 'CAPTCHA is active and verified on the server for every application.', 'cinode-recruitment' ); ?></span></p>
+				<?php else : ?>
+					<p><span style="color:#b26200; font-weight:bold;"><?php esc_html_e( 'CAPTCHA is not active. Applications are only protected by rate limiting.', 'cinode-recruitment' ); ?></span></p>
+				<?php endif; ?>
 				<ol class="cinode-step-list">
 					<li>
 						<?php printf( wp_kses( __( 'Go to the %1$sGoogle reCAPTCHA Admin Console %2$s%3$s and register your site to obtain a %4$sSite Key%5$s and %4$sSecret Key%5$s.', 'cinode-recruitment' ), array( 'a' => array( 'href' => array(), 'target' => array(), 'rel' => array() ), 'span' => array( 'class' => array(), 'style' => array(), 'aria-hidden' => array() ), 'strong' => array() ) ), '<a href="https://www.google.com/recaptcha/admin/create" target="_blank" rel="noopener noreferrer">', '<span class="dashicons dashicons-external" style="font-size:0.85em;vertical-align:middle;" aria-hidden="true"></span>', '</a>', '<strong>', '</strong>' ); ?>
 					</li>
 					<li>
-						<?php printf( wp_kses( __( 'Install the %1$sCAPTCHA 4WP %2$s%3$s plugin from the WordPress plugin directory.', 'cinode-recruitment' ), array( 'a' => array( 'href' => array(), 'target' => array(), 'rel' => array() ), 'span' => array( 'class' => array(), 'style' => array(), 'aria-hidden' => array() ) ) ), '<a href="https://wordpress.org/plugins/advanced-nocaptcha-recaptcha/" target="_blank" rel="noopener noreferrer">', '<span class="dashicons dashicons-external" style="font-size:0.85em;vertical-align:middle;" aria-hidden="true"></span>', '</a>' ); ?>
+						<?php printf( wp_kses( __( 'Install the %1$sCAPTCHA 4WP %2$s%3$s plugin (version 7.6 or later) from the WordPress plugin directory.', 'cinode-recruitment' ), array( 'a' => array( 'href' => array(), 'target' => array(), 'rel' => array() ), 'span' => array( 'class' => array(), 'style' => array(), 'aria-hidden' => array() ) ) ), '<a href="https://wordpress.org/plugins/advanced-nocaptcha-recaptcha/" target="_blank" rel="noopener noreferrer">', '<span class="dashicons dashicons-external" style="font-size:0.85em;vertical-align:middle;" aria-hidden="true"></span>', '</a>' ); ?>
 					</li>
 					<li><?php printf( wp_kses( __( 'In the CAPTCHA 4WP settings, enter your %1$sSite Key%2$s and %1$sSecret Key%2$s.', 'cinode-recruitment' ), array( 'strong' => array() ) ), '<strong>', '</strong>' ); ?></li>
 					<li><?php esc_html_e( 'The Cinode Recruitment form will automatically integrate with reCAPTCHA once the plugin is configured.', 'cinode-recruitment' ); ?></li>

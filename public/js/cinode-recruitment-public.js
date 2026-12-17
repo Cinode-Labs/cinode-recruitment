@@ -14,24 +14,11 @@ jQuery(document).ready(function ($) {
     event.preventDefault();
     var currentForm = $(this);
 
-    // ----------------------------------------------------------------
-    // Read per-form configuration from data-* attributes written by the
-    // PHP shortcode.  This allows multiple shortcodes on the same page
-    // to each carry their own independent settings without relying on
-    // globally-scoped JS variables that would be overwritten.
-    // ----------------------------------------------------------------
-    var pipelineId           = parseInt(currentForm.data('pipeline-id') || 0, 10);
-    var pipelineStageId      = parseInt(currentForm.data('pipeline-stage-id') || 0, 10);
-    var recruitmentManagerId = parseInt(currentForm.data('recruitment-manager-id') || 0, 10);
-    var teamId               = parseInt(currentForm.data('team-id') || 0, 10);
-    var companyAddressId     = parseInt(currentForm.data('company-address-id') || 0, 10);
-    var recruitmentSourceId  = parseInt(currentForm.data('recruitment-source-id') || 0, 10);
-    var campaignCode         = currentForm.data('campaign-code') || '';
-    var currencyId           = parseInt(currentForm.data('currency-id') || 1, 10);
-    var recipientType        = currentForm.data('recipient-type') || 'candidate';
-    var cvRequired           = currentForm.data('cv-required') === true;
-    var parseCV              = currentForm.data('parse-cv') === true;
-    var autoSubcontractorGroupIds = currentForm.data('auto-subcontractor-group-ids') || [];
+    // Routing IDs, groups and other settings are in the signed form config
+    // (data-cinode-config) and are read on the server. Only what the script
+    // itself needs is read here, per form, so several forms can share a page.
+    var recipientType = currentForm.attr('data-recipient-type') || 'candidate';
+    var cvRequired    = currentForm.attr('data-cv-required') === 'true';
 
     currentForm.find('.spinner').show();
 
@@ -45,8 +32,8 @@ jQuery(document).ready(function ($) {
     var linkedInUrl = currentForm.find("input[name='LinkedInUrl']");
     var companyAddressSelect = currentForm.find("select[name='companyAddressId'] option:selected");
     var multiplePipeline = currentForm.find("select[name='selectedPipelineId'] option:selected").val();
-    var multipleStageId  = currentForm.find("select[name='selectedPipelineId'] option:selected").attr('stageId');
-    var file        = currentForm.find('input.file-upload')[0].files[0];
+    var fileInput   = currentForm.find('input.file-upload');
+    var file        = fileInput[0].files[0];
     var terms       = currentForm.find("input[name='terms']");
     var availableFrom = currentForm.find("input[name='availableFrom']");
     var gender      = currentForm.find("select[name='gender']");
@@ -73,62 +60,29 @@ jQuery(document).ready(function ($) {
         formData.append('lastName', last_name.val());
         formData.append('email', email.val());
         formData.append('phone', phone.val());
-        formData.append('description', description.val());
+        formData.append('description', description.val() || '');
         formData.append('linkedInUrl', linkedInUrl.val());
-        formData.append('state', 0);
-        formData.append('currencyId', currencyId);
-        formData.append('recipient_type', recipientType);
-        formData.append('parse_cv', parseCV ? '1' : '0');
+        formData.append('formConfig', currentForm.find('form').attr('data-cinode-config') || '');
+        formData.append('captchaResponse', captchaResponse());
 
         if (recipientType === 'subcontractor') {
           formData.append('gender', gender.length > 0 ? gender.val() : '0');
-          // User-selected groups (from visible selector).
           subcontractorGroupIds.forEach(function (id) {
             if (id) { formData.append('subcontractorGroupIds[]', id); }
           });
-          // Auto-join groups set in admin/shortcode (no visible selector).
-          autoSubcontractorGroupIds.forEach(function (id) {
-            formData.append('subcontractorGroupIds[]', id);
-          });
         }
 
-        // Subcontractors cannot be placed into pipelines.
-        if (recipientType !== 'subcontractor') {
-          if (pipelineId) {
-            formData.append('pipelineId', pipelineId);
-          } else if (multiplePipeline) {
-            formData.append('pipelineId', multiplePipeline);
-          }
-
-          if (pipelineStageId) {
-            formData.append('pipelineStageId', pipelineStageId);
-          } else if (multipleStageId) {
-            formData.append('pipelineStageId', multipleStageId);
-          }
+        if (multiplePipeline) {
+          formData.append('selectedPipelineId', multiplePipeline);
         }
 
-        if (recruitmentManagerId) {
-          formData.append('recruitmentManagerId', recruitmentManagerId);
-        }
-        if (teamId) {
-          formData.append('teamId', teamId);
-        }
-        if (companyAddressId) {
-          formData.append('companyAddressId', companyAddressId);
-        } else if (companyAddressSelect.length === 1) {
+        if (companyAddressSelect.length === 1) {
           formData.append('companyAddressId', companyAddressSelect.val());
-        } else {
-          formData.append('companyAddressId', '');
         }
 
         if (availableFrom.length > 0) {
           formData.append('availableFrom', availableFrom.val());
         }
-
-        if (recruitmentSourceId) {
-          formData.append('recruitmentSourceId', recruitmentSourceId);
-        }
-        formData.append('campaignCode', campaignCode);
 
         submitRequest(formData, currentForm);
       } else {
@@ -137,6 +91,28 @@ jQuery(document).ready(function ($) {
     } else {
       currentForm.find('.cinode-terms-validate').show();
       currentForm.find('.spinner').hide();
+    }
+
+    function captchaResponse() {
+      var token = "";
+      currentForm
+        .find('[name="g-recaptcha-response"], [name="h-captcha-response"], [name="cf-turnstile-response"]')
+        .each(function () {
+          if (!token && $(this).val()) {
+            token = $(this).val();
+          }
+        });
+      return token;
+    }
+
+    function fileIsValid() {
+      if (!file) {
+        return true;
+      }
+      var allowed = (fileInput.attr("accept") || "").toLowerCase().split(",");
+      var extension = "." + file.name.split(".").pop().toLowerCase();
+      var maxSize = parseInt(fileInput.attr("data-max-size"), 10) || 0;
+      return allowed.indexOf(extension) !== -1 && (!maxSize || file.size <= maxSize);
     }
 
     function validateRequiredInputs() {
@@ -174,6 +150,13 @@ jQuery(document).ready(function ($) {
         currentForm.find('.cinode-file-required').hide();
       }
 
+      if (fileIsValid()) {
+        currentForm.find('.cinode-file-invalid').hide();
+      } else {
+        currentForm.find('.cinode-file-invalid').show();
+        errorMessage.push('Invalid file');
+      }
+
       // Gender required for subcontractor mode.
       if (recipientType === 'subcontractor' && gender.length > 0 && (gender.val() === null || gender.val() === '')) {
         currentForm.find('.cinode-gender-required').show();
@@ -183,6 +166,25 @@ jQuery(document).ready(function ($) {
       }
 
       return errorMessage;
+    }
+
+    function resetCaptcha() {
+      try {
+        if (window.grecaptcha && typeof window.grecaptcha.reset === "function") {
+          window.grecaptcha.reset();
+        }
+      } catch (e) {
+        // Invisible/v3 captchas have no widget to reset.
+      }
+    }
+
+    function showError() {
+      currentForm.find(".cinode-error-msg").show(300);
+      setTimeout(function () {
+        currentForm.find(".cinode-error-msg").fadeOut("fast");
+      }, 6000);
+      currentForm.find(".spinner").hide();
+      resetCaptcha();
     }
 
     function submitRequest(data, currentForm) {
@@ -195,23 +197,23 @@ jQuery(document).ready(function ($) {
         data: data,
         contentType: false,
         processData: false,
-        success: function (response) {
-          if (response.status === 201) {
+        success: function (response, status, xhr) {
+          if (xhr.status === 201 && response && response.success) {
             currentForm.find('.spinner').hide();
             currentForm.find('.cinode-success-msg').show(300);
             setTimeout(function () {
               currentForm.find('.cinode-success-msg').fadeOut('fast');
             }, 5000);
-            currentForm.find('input:checkbox').removeAttr('checked');
-            currentForm.find(':input').not(':button, :submit, :reset, :hidden').val('');
+            // reset() keeps the values of checkboxes and selects, so the form can be sent again.
+            currentForm.find('form')[0].reset();
             currentForm.find('.file-name').text('');
+            resetCaptcha();
           } else {
-            currentForm.find('.cinode-error-msg').show(300);
-            setTimeout(function () {
-              currentForm.find('.cinode-error-msg').fadeOut('fast');
-            }, 6000);
-            currentForm.find('.spinner').hide();
+            showError();
           }
+        },
+        error: function () {
+          showError();
         },
       });
     }

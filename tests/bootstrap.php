@@ -75,10 +75,13 @@ if (!class_exists('WP_Error')) {
     class WP_Error {
         protected $code;
         protected $message;
-        public function __construct($code = '', $message = '') {
+        protected $data;
+        public function __construct($code = '', $message = '', $data = '') {
             $this->code    = $code;
             $this->message = $message;
+            $this->data    = $data;
         }
+        public function get_error_data() { return $this->data; }
         public function get_error_code() { return $this->code; }
         public function get_error_message() { return $this->message; }
     }
@@ -253,6 +256,24 @@ if (!function_exists('wp_check_filetype_and_ext')) {
         $ext = pathinfo($filename, PATHINFO_EXTENSION);
         return array('ext' => $ext, 'type' => 'application/octet-stream');
     }
+}
+if (!function_exists('wp_salt')) {
+    function wp_salt($scheme = 'auth') { return 'test-salt-' . $scheme; }
+}
+if (!function_exists('is_email')) {
+    function is_email($email) { return filter_var((string) $email, FILTER_VALIDATE_EMAIL); }
+}
+if (!function_exists('apply_filters')) {
+    function apply_filters($hook, $value, ...$args) {
+        $filter = $GLOBALS['__wp_filters'][$hook] ?? null;
+        return is_callable($filter) ? $filter($value, ...$args) : $value;
+    }
+}
+if (!function_exists('wp_max_upload_size')) {
+    function wp_max_upload_size() { return 64 * 1024 * 1024; }
+}
+if (!defined('MB_IN_BYTES')) {
+    define('MB_IN_BYTES', 1024 * 1024);
 }
 if (!defined('MINUTE_IN_SECONDS')) {
     define('MINUTE_IN_SECONDS', 60);
