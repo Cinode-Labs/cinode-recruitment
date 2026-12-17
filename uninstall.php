@@ -24,3 +24,6 @@
 if ( ! defined( 'WP_UNINSTALL_PLUGIN' ) ) {
 	exit;
 }
+
+// Cached copy of Cinode's custom field definitions.
+delete_option( 'cinode_recruitment_cf_defs_last' );

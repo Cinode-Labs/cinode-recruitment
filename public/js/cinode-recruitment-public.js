@@ -38,6 +38,37 @@ jQuery(document).ready(function ($) {
     var availableFrom = currentForm.find("input[name='availableFrom']");
     var gender      = currentForm.find("select[name='gender']");
 
+    // Cinode custom fields. Read by data attribute, never by building a
+    // selector from the field name, since names may contain any character.
+    var customFieldInputs = currentForm.find('.cinode-custom-field');
+    function customFieldValue(el) {
+      var value = $(el).val();
+      if (Array.isArray(value)) {
+        return value.filter(function (v) { return v !== ''; });
+      }
+      return value === null || value === undefined ? '' : String(value).trim();
+    }
+
+    // Min, max, step and length come from the input's own attributes. The
+    // pattern is checked the way Cinode does: the whole value must match.
+    // A pattern the browser cannot compile is skipped, as Cinode does.
+    function customFieldIsValid(el) {
+      if (typeof el.checkValidity === 'function' && !el.checkValidity()) {
+        return false;
+      }
+      var pattern = $(el).attr('data-pattern');
+      if (!pattern) {
+        return true;
+      }
+      var regex;
+      try {
+        regex = new RegExp('^(?:' + pattern + ')$', 'u');
+      } catch (e) {
+        return true;
+      }
+      return regex.test(customFieldValue(el));
+    }
+
     // Collect subcontractor group IDs (checkboxes or single select).
     var subcontractorGroupIds = [];
     currentForm.find('input[name="subcontractorGroupIds[]"]:checked').each(function () {
@@ -64,6 +95,17 @@ jQuery(document).ready(function ($) {
         formData.append('linkedInUrl', linkedInUrl.val());
         formData.append('formConfig', currentForm.find('form').attr('data-cinode-config') || '');
         formData.append('captchaResponse', captchaResponse());
+
+        if (customFieldInputs.length > 0) {
+          var customFields = {};
+          customFieldInputs.each(function () {
+            var value = customFieldValue(this);
+            if (value.length > 0) {
+              customFields[$(this).attr('data-field-name')] = value;
+            }
+          });
+          formData.append('customFields', JSON.stringify(customFields));
+        }
 
         if (recipientType === 'subcontractor') {
           formData.append('gender', gender.length > 0 ? gender.val() : '0');
@@ -165,6 +207,21 @@ jQuery(document).ready(function ($) {
         currentForm.find('.cinode-gender-required').hide();
       }
 
+      // Custom fields: required in Cinode, and values Cinode would refuse.
+      customFieldInputs.each(function () {
+        var wrap = $(this).closest('.cinode-custom-field-wrap');
+        var label = $(this).attr('data-label') || $(this).attr('data-field-name') || 'Custom field';
+        var empty = customFieldValue(this).length === 0;
+        wrap.find('.cinode-custom-field-required, .cinode-custom-field-invalid').hide();
+        if (empty && $(this).attr('data-required') === 'true') {
+          wrap.find('.cinode-custom-field-required').show();
+          errorMessage.push(label + ' is required');
+        } else if (!empty && !customFieldIsValid(this)) {
+          wrap.find('.cinode-custom-field-invalid').show();
+          errorMessage.push(label + ' is invalid');
+        }
+      });
+
       return errorMessage;
     }
 
@@ -212,7 +269,20 @@ jQuery(document).ready(function ($) {
             showError();
           }
         },
-        error: function () {
+        // A 400 names the custom fields Cinode would refuse, so mark them.
+        error: function (xhr) {
+          var fields = xhr && xhr.responseJSON && xhr.responseJSON.fields;
+          if (fields && typeof fields === 'object') {
+            currentForm.find('.cinode-custom-field').each(function () {
+              var reason = fields[$(this).attr('data-field-name')];
+              var wrap = $(this).closest('.cinode-custom-field-wrap');
+              if (reason === 'missing') {
+                wrap.find('.cinode-custom-field-required').show();
+              } else if (reason === 'invalid') {
+                wrap.find('.cinode-custom-field-invalid').show();
+              }
+            });
+          }
           showError();
         },
       });
