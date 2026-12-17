@@ -13,16 +13,15 @@
  * @package           Cinode_Recruitment
  *
  * @wordpress-plugin
- * Plugin Name:       Cinode recruitment plugin
+ * Plugin Name:       Cinode
  * Plugin URI:        cinode.com
- * Description:       This is Cinode Candidate Recruitment plugin. 
- * Version:           1.5.2
+ * Description:       Integrate your WordPress site with Cinode's Recruitment module. Capture candidate and subcontractor applications directly into your Cinode instance.
+ * Version:           1.6.3
  * Author:            Cinode
  * Author URI:        cinode.com
  * License:           GPL-2.0+
  * License URI:       http://www.gnu.org/licenses/gpl-2.0.txt
  * Text Domain:       cinode-recruitment
- 
  */
 
 // If this file is called directly, abort.
@@ -33,7 +32,7 @@ if (!defined('WPINC')) {
 /**
  * Currently plugin version.
  */
-define('CINODE_RECRUITMENT_VERSION', '1.5.2');
+define('CINODE_RECRUITMENT_VERSION', '1.6.3');
 
 /**
  * The code that runs during plugin activation.
@@ -138,6 +137,13 @@ function cinode_recruitment_route()
 						'type' => 'string',
 						'description' => 'CAPTCHA token',
 					),
+					'gender' => array(
+						'type' => 'string',
+						'description' => 'Gender (0=Other, 1=Male, 2=Female), subcontractor forms only',
+					),
+					'subcontractorGroupIds' => array(
+						'description' => 'Selected subcontractor groups, only used when the form shows the group selector',
+					),
 					'formConfig' => array(
 						'required' => true,
 						'type' => 'string',
@@ -164,16 +170,22 @@ function cinodeRecruitmentPost($request)
 		return cinode_recruitment_rest_response(403);
 	}
 
-	$first_name = sanitize_text_field((string) $request['firstName']);
-	$last_name  = sanitize_text_field((string) $request['lastName']);
-	$email      = trim((string) $request['email']);
+	$email = trim((string) $request['email']);
+
+	$applicant = array(
+		'firstName'   => sanitize_text_field((string) $request['firstName']),
+		'lastName'    => sanitize_text_field((string) $request['lastName']),
+		'phone'       => sanitize_text_field((string) $request['phone']),
+		'description' => sanitize_textarea_field((string) $request['description']),
+		'linkedInUrl' => esc_url_raw((string) $request['linkedInUrl'], array('http', 'https')),
+	);
 
 	// Validate before sanitizing: sanitize_email() would turn "a@b.c, x@y.z" into a different valid-looking address.
-	if ($first_name === '' || $last_name === '' || !is_email($email)) {
+	if ($applicant['firstName'] === '' || $applicant['lastName'] === '' || !is_email($email)) {
 		return cinode_recruitment_rest_response(400);
 	}
 
-	$email = sanitize_email($email);
+	$applicant['email'] = sanitize_email($email);
 
 	// Validate the attachment before anything is sent to Cinode.
 	$file = cinode_recruitment_get_validated_file($request);
@@ -181,25 +193,50 @@ function cinodeRecruitmentPost($request)
 		return cinode_recruitment_rest_response($file->get_error_data());
 	}
 
+	if ($file === null && !empty($config['cvRequired'])) {
+		return cinode_recruitment_rest_response(400);
+	}
+
 	if (true !== apply_filters('cinode_recruitment_verify_submission', true, $request)) {
 		return cinode_recruitment_rest_response(403);
 	}
 
-	$body = array(
-		'firstName' => $first_name,
-		'lastName' => $last_name,
-		'description' => sanitize_textarea_field((string) $request['description']),
-		'email' => $email,
-		'phone' => sanitize_text_field((string) $request['phone']),
-		'linkedInUrl' => esc_url_raw((string) $request['linkedInUrl'], array('http', 'https')),
-		'state' => 0,
-		'currencyId' => intval($config['currencyId'] ?? 1),
-	);
-
 	// Routing fields come from the signed shortcode config, never directly from the request.
+	$applicant['currencyId']       = intval($config['currencyId'] ?? 1);
+	$applicant['companyAddressId'] = intval($config['companyAddressId'] ?? 0);
+	if ($applicant['companyAddressId'] === 0 && !empty($config['locationSelect'])) {
+		$applicant['companyAddressId'] = intval($request['companyAddressId']);
+	}
+
+	$options   = get_option('cinode_recruitment_options');
+	$companyId = intval($options['option_companyId'] ?? 0);
+	$token     = $options['option_apiKey'] ?? '';
+	$parse_cv  = !empty($config['parseCv']);
+
+	if (($config['recipientType'] ?? 'candidate') === 'subcontractor') {
+		$applicant['gender']   = in_array((string) $request['gender'], array('1', '2'), true) ? intval($request['gender']) : 0;
+		$applicant['groupIds'] = cinode_recruitment_resolve_group_ids($config, $request['subcontractorGroupIds']);
+
+		return cinode_recruitment_create_subcontractor($applicant, $companyId, $token, $options, $file, $parse_cv);
+	}
+
+	$available_from = (string) $request['availableFrom'];
+	if (!empty($config['availableFrom']) && preg_match('/^\d{4}-\d{2}-\d{2}$/', $available_from)) {
+		$applicant['availableFromDate'] = $available_from;
+	}
+
+	$applicant += cinode_recruitment_resolve_candidate_routing($config, $request['selectedPipelineId']);
+
+	return cinode_recruitment_create_candidate($applicant, $companyId, $token, $file, $parse_cv);
+}
+
+add_action('rest_api_init', 'cinode_recruitment_route');
+
+function cinode_recruitment_resolve_candidate_routing($config, $selected_pipeline_id)
+{
 	$pipeline_id       = intval($config['pipelineId'] ?? 0);
 	$pipeline_stage_id = intval($config['pipelineStageId'] ?? 0);
-	$selected_pipeline = intval($request['selectedPipelineId']);
+	$selected_pipeline = intval($selected_pipeline_id);
 	if ($selected_pipeline > 0 && !empty($config['pipelines']) && is_array($config['pipelines'])) {
 		foreach ($config['pipelines'] as $pipeline) {
 			if (intval($pipeline['id'] ?? 0) === $selected_pipeline) {
@@ -210,39 +247,73 @@ function cinodeRecruitmentPost($request)
 		}
 	}
 
-	$company_address_id = intval($config['companyAddressId'] ?? 0);
-	if ($company_address_id === 0 && !empty($config['locationSelect'])) {
-		$company_address_id = intval($request['companyAddressId']);
-	}
-
-	$optional_ids = array(
-		'pipelineId' => $pipeline_id,
-		'pipelineStageId' => $pipeline_stage_id,
+	return array(
+		'pipelineId'           => $pipeline_id,
+		'pipelineStageId'      => $pipeline_stage_id,
 		'recruitmentManagerId' => intval($config['recruitmentManagerId'] ?? 0),
-		'teamId' => intval($config['teamId'] ?? 0),
-		'companyAddressId' => $company_address_id,
-		'recruitmentSourceId' => intval($config['recruitmentSourceId'] ?? 0),
+		'teamId'               => intval($config['teamId'] ?? 0),
+		'recruitmentSourceId'  => intval($config['recruitmentSourceId'] ?? 0),
+		'campaignCode'         => sanitize_text_field((string) ($config['campaignCode'] ?? '')),
 	);
-	foreach ($optional_ids as $key => $value) {
-		if ($value > 0) {
-			$body[$key] = $value;
+}
+
+/**
+ * The groups a subcontractor joins: the configured auto-join groups, plus the
+ * applicant's own choice when the form shows the selector. A choice outside
+ * the configured list is dropped; an empty list means the form shows every group.
+ */
+function cinode_recruitment_resolve_group_ids($config, $submitted)
+{
+	$chosen = array();
+
+	if (!empty($config['groupSelect'])) {
+		$chosen  = cinode_recruitment_parse_ids($submitted);
+		$allowed = cinode_recruitment_parse_ids($config['groupIds'] ?? array());
+		if (!empty($allowed)) {
+			$chosen = array_intersect($chosen, $allowed);
+		}
+		if (empty($config['groupMultiple'])) {
+			$chosen = array_slice($chosen, 0, 1);
 		}
 	}
 
-	$available_from = (string) $request['availableFrom'];
-	if (!empty($config['availableFrom']) && preg_match('/^\d{4}-\d{2}-\d{2}$/', $available_from)) {
-		$body['availableFromDate'] = $available_from;
+	return array_values(array_unique(array_merge($chosen, cinode_recruitment_parse_ids($config['autoGroupIds'] ?? array()))));
+}
+
+/** Positive integer IDs from an array or a comma-separated string. */
+function cinode_recruitment_parse_ids($ids)
+{
+	if (!is_array($ids)) {
+		$ids = explode(',', (string) $ids);
 	}
 
-	$campaign_code = sanitize_text_field((string) ($config['campaignCode'] ?? ''));
-	if ($campaign_code !== '') {
-		$body['campaignCode'] = $campaign_code;
-	}
+	return array_values(array_filter(array_map('intval', array_filter($ids, 'is_scalar')), function ($id) {
+		return $id > 0;
+	}));
+}
 
-	$cinode_recruitment_options = get_option('cinode_recruitment_options');
-	$companyId = intval($cinode_recruitment_options['option_companyId'] ?? 0);
-	$token = $cinode_recruitment_options['option_apiKey'] ?? '';
+function cinode_recruitment_create_candidate($applicant, $companyId, $token, $file = null, $parse_cv = false)
+{
 	$url = "https://api.cinode.app/v0.1/companies/" . $companyId . "/candidates";
+
+	$body = array(
+		'firstName'   => $applicant['firstName'],
+		'lastName'    => $applicant['lastName'],
+		'description' => $applicant['description'],
+		'email'       => $applicant['email'],
+		'phone'       => $applicant['phone'],
+		'linkedInUrl' => $applicant['linkedInUrl'],
+		'state'       => 0,
+		'currencyId'  => $applicant['currencyId'],
+	);
+
+	// Only include optional fields when actually set; sending 0 causes the
+	// Cinode API to reject the request.
+	foreach (array('pipelineId', 'pipelineStageId', 'recruitmentManagerId', 'teamId', 'companyAddressId', 'recruitmentSourceId', 'availableFromDate', 'campaignCode') as $key) {
+		if (!empty($applicant[$key])) {
+			$body[$key] = $applicant[$key];
+		}
+	}
 
 	$args = array(
 		'body' => wp_json_encode($body),
@@ -268,18 +339,118 @@ function cinodeRecruitmentPost($request)
 	}
 
 	$json_response = json_decode(wp_remote_retrieve_body($post_result), true);
-	$candidateId = intval($json_response['id'] ?? 0);
+	$candidateId   = intval($json_response['id'] ?? 0);
 
 	if ($file !== null && $candidateId > 0) {
-		cinode_recruitment_upload_file($file, $candidateId);
+		// Parse CV: first create a user account for the candidate, then import the CV
+		if ($parse_cv) {
+			$companyUserId = cinode_recruitment_create_candidate_user($applicant, $candidateId, $companyId, $token);
+			if (!empty($companyUserId)) {
+				cinode_recruitment_import_user_profile($file, $companyUserId, $companyId, $token);
+			}
+		}
+
+		cinode_recruitment_upload_attachment($file, 'candidates/' . $candidateId, $companyId, $token);
 	}
 
-	cinode_recruitment_send_mail($email);
+	cinode_recruitment_send_mail($applicant['email']);
 
 	return cinode_recruitment_rest_response(201);
 }
 
-add_action('rest_api_init', 'cinode_recruitment_route');
+function cinode_recruitment_create_subcontractor($applicant, $companyId, $token, $options, $file = null, $parse_cv = false)
+{
+	$url = "https://api.cinode.app/v0.1/companies/" . $companyId . "/subcontractors";
+
+	$language_id = cinode_recruitment_default_language_id($options);
+
+	// Generate a secure random password; the subcontractor sets their own via the welcome email.
+	$password = wp_generate_password(20, true, true);
+
+	$body = array(
+		'firstName'       => $applicant['firstName'],
+		'lastName'        => $applicant['lastName'],
+		'email'           => $applicant['email'],
+		'phone'           => $applicant['phone'],
+		'gender'          => $applicant['gender'] ?? 0,
+		'languageId'      => $language_id,
+		'profileLanguageId' => $language_id,
+		'password'        => $password,
+		'passwordConfirm' => $password,
+		'currencyId'      => $applicant['currencyId'],
+		'createProfile'   => true,
+	);
+
+	// The subcontractor API has no fields for a message or an available-from
+	// date, so the form does not ask for them.
+	if (!empty($applicant['linkedInUrl'])) {
+		$body['linkedIn'] = $applicant['linkedInUrl'];
+	}
+	if (!empty($applicant['companyAddressId'])) {
+		$body['companyAddressId'] = $applicant['companyAddressId'];
+	}
+
+	$headers = array(
+		'Accept'        => 'application/json',
+		'Content-Type'  => 'application/json',
+		'Authorization' => 'Bearer ' . $token,
+	);
+
+	$post_result = wp_remote_post($url, array(
+		'body'    => wp_json_encode($body),
+		'timeout' => 20,
+		'headers' => $headers,
+	));
+
+	if (is_wp_error($post_result)) {
+		error_log('Cinode Recruitment: subcontractor create failed: ' . $post_result->get_error_message());
+		return cinode_recruitment_rest_response(502);
+	}
+
+	$response_code = wp_remote_retrieve_response_code($post_result);
+	if ($response_code !== 201) {
+		error_log('Cinode Recruitment: subcontractor create returned HTTP ' . $response_code);
+		return cinode_recruitment_rest_response(502);
+	}
+
+	$json_response = json_decode(wp_remote_retrieve_body($post_result), true);
+	// id = subcontractor entity ID (used for URL paths like /attachments, /send-welcome-email)
+	// companyUserId = user account ID (used for /users/{id}/profile/import and group membership)
+	$subcontractorId = intval($json_response['id'] ?? 0);
+	$companyUserId   = cinode_recruitment_get_company_user_id($json_response);
+
+	if (!empty($companyUserId)) {
+		foreach ($applicant['groupIds'] ?? array() as $group_id) {
+			cinode_recruitment_add_to_subcontractor_group($companyId, $token, $companyUserId, $group_id);
+		}
+
+		if ($file !== null && $parse_cv) {
+			cinode_recruitment_import_user_profile($file, $companyUserId, $companyId, $token);
+		}
+	}
+
+	if ($subcontractorId > 0) {
+		if ($file !== null) {
+			cinode_recruitment_upload_attachment($file, 'subcontractors/' . $subcontractorId, $companyId, $token);
+		}
+
+		// Send welcome email so the subcontractor can set their own password
+		wp_remote_post($url . '/' . $subcontractorId . '/send-welcome-email', array('timeout' => 20, 'headers' => $headers));
+	}
+
+	// Send confirmation email to applicant
+	cinode_recruitment_send_mail($applicant['email']);
+
+	return cinode_recruitment_rest_response(201);
+}
+
+/** Language for new Cinode accounts: the admin's choice, or Swedish (714). */
+function cinode_recruitment_default_language_id($options)
+{
+	$language_id = intval($options['option_subcontractor_default_language_id'] ?? 0);
+
+	return $language_id > 0 ? $language_id : 714;
+}
 
 function cinode_recruitment_rest_response($status)
 {
@@ -458,7 +629,78 @@ function cinode_recruitment_safe_filename($original, $ext)
 	return $name . '.' . $ext;
 }
 
-function cinode_recruitment_upload_file($file, $candidateId)
+function cinode_recruitment_get_company_user_id($response)
+{
+	if (!is_array($response)) {
+		return null;
+	}
+
+	$companyUserId = $response['companyUserId'] ?? null;
+
+	if ($companyUserId === null) {
+		$companyUser = $response['companyUser'] ?? null;
+		if (is_array($companyUser)) {
+			$companyUserId = $companyUser['companyUserId'] ?? $companyUser['id'] ?? null;
+		}
+	}
+
+	$companyUserId = intval($companyUserId);
+
+	return $companyUserId > 0 ? $companyUserId : null;
+}
+
+function cinode_recruitment_create_candidate_user($applicant, $candidateId, $companyId, $token)
+{
+	$url = 'https://api.cinode.app/v0.1/companies/' . $companyId . '/candidates/' . intval($candidateId) . '/user';
+
+	$password = wp_generate_password(20, true, true);
+
+	$language_id = cinode_recruitment_default_language_id(get_option('cinode_recruitment_options'));
+
+	$body = array(
+		'firstName'         => $applicant['firstName'],
+		'lastName'          => $applicant['lastName'],
+		'email'             => $applicant['email'],
+		'password'          => $password,
+		'confirmPassword'   => $password,
+		'languageId'        => $language_id,
+		'createProfile'     => true,
+	);
+
+	$args = array(
+		'body'    => wp_json_encode($body),
+		'timeout' => 20,
+		'headers' => array(
+			'Accept'        => 'text/plain, application/json, text/json, application/xml, text/xml',
+			'Content-Type'  => 'application/json',
+			'Authorization' => 'Bearer ' . $token,
+		),
+	);
+
+	$result = wp_remote_post($url, $args);
+
+	if (is_wp_error($result)) {
+		error_log('Cinode Recruitment: candidate user create failed – ' . $result->get_error_message());
+		return null;
+	}
+
+	$response_code = wp_remote_retrieve_response_code($result);
+
+	if ($response_code === 200 || $response_code === 201) {
+		$json_response = json_decode(wp_remote_retrieve_body($result), true);
+		return cinode_recruitment_get_company_user_id($json_response);
+	}
+
+	error_log('Cinode Recruitment: candidate user create returned HTTP ' . $response_code . ' – ' . wp_remote_retrieve_body($result));
+	return null;
+}
+
+/**
+ * Attach the validated file to a candidate or subcontractor.
+ *
+ * @param string $owner_path 'candidates/{id}' or 'subcontractors/{id}'.
+ */
+function cinode_recruitment_upload_attachment($file, $owner_path, $companyId, $token)
 {
 	// Read directly from PHP's temporary upload; the file is never written to wp-content/uploads.
 	$file_data = file_get_contents($file['tmp_name']);
@@ -468,44 +710,207 @@ function cinode_recruitment_upload_file($file, $candidateId)
 		return null;
 	}
 
-	$cinode_recruitment_options = get_option('cinode_recruitment_options');
-	$companyId = intval($cinode_recruitment_options['option_companyId'] ?? 0);
-	$token = $cinode_recruitment_options['option_apiKey'] ?? '';
+	$url = 'https://api.cinode.app/v0.1/companies/' . $companyId . '/' . $owner_path . '/attachments';
 
-	$url_attach = 'https://api.cinode.app/v0.1/companies/' . $companyId . '/candidates/' . intval($candidateId) . '/attachments';
+	$result = cinode_recruitment_multipart_post($url, $token, array(
+		array('name' => 'files', 'filename' => $file['name'], 'type' => $file['type'], 'data' => $file_data),
+		array('name' => 'title', 'data' => $file['name']),
+	), 30);
 
-	$boundary = cinode_recruitment_boundary();
+	if (is_wp_error($result)) {
+		error_log('Cinode Recruitment: attachment upload failed: ' . $result->get_error_message());
+	} elseif (wp_remote_retrieve_response_code($result) >= 300) {
+		error_log('Cinode Recruitment: attachment upload returned HTTP ' . wp_remote_retrieve_response_code($result));
+	}
 
-	$body = '';
-	$body .= '--' . $boundary . "\r\n";
-	$body .= 'Content-Disposition: form-data; name="files"; filename="' . $file['name'] . "\"\r\n";
-	$body .= 'Content-Type: ' . $file['type'] . "\r\n\r\n";
-	$body .= $file_data . "\r\n";
-	$body .= '--' . $boundary . "\r\n";
-	$body .= 'Content-Disposition: form-data; name="title"' . "\r\n";
-	$body .= 'Content-Type: application/json' . "\r\n\r\n";
-	$body .= $file['name'] . "\r\n";
-	$body .= '--' . $boundary . '--' . "\r\n";
+	return $result;
+}
+
+function cinode_recruitment_import_user_profile($file, $companyUserId, $companyId, $token)
+{
+	$file_data = file_get_contents($file['tmp_name']);
+	if ($file_data === false) {
+		error_log('Cinode Recruitment: could not read uploaded file');
+		return null;
+	}
+
+	$url = 'https://api.cinode.app/v0.1/companies/' . $companyId . '/users/' . $companyUserId . '/profile/import';
+
+	$result = cinode_recruitment_multipart_post($url, $token, array(
+		array('name' => 'File', 'filename' => $file['name'], 'type' => $file['type'], 'data' => $file_data),
+		array('name' => 'ImportSkills', 'data' => 'true'),
+	), 30);
+
+	if (is_wp_error($result)) {
+		error_log('Cinode Recruitment: profile import failed – ' . $result->get_error_message());
+	} else {
+		$response_code = wp_remote_retrieve_response_code($result);
+		if ($response_code < 200 || $response_code >= 300) {
+			error_log('Cinode Recruitment: profile import returned HTTP ' . $response_code . ' – ' . wp_remote_retrieve_body($result));
+		}
+	}
+
+	return $result;
+}
+
+function cinode_recruitment_add_to_subcontractor_group($companyId, $token, $companyUserId, $groupId)
+{
+	$url  = 'https://api.cinode.app/v0.1/companies/' . $companyId . '/subcontractors/groups/' . intval($groupId) . '/members';
+	$body = wp_json_encode(array('companyUserSubcontractorId' => intval($companyUserId)));
 
 	$args = array(
-		'body' => $body,
-		'timeout' => 30,
+		'body'    => $body,
+		'timeout' => 20,
 		'headers' => array(
-			'Accept' => 'application/json',
-			'Content-Type' => 'multipart/form-data; boundary=' . $boundary,
+			'Accept'        => 'text/plain, application/json, text/json, application/xml, text/xml',
+			'Content-Type'  => 'application/json',
 			'Authorization' => 'Bearer ' . $token,
 		),
 	);
 
-	$post_attach_result = wp_remote_post($url_attach, $args);
+	return wp_remote_post($url, $args);
+}
 
-	if (is_wp_error($post_attach_result)) {
-		error_log('Cinode Recruitment: attachment upload failed: ' . $post_attach_result->get_error_message());
-	} elseif (wp_remote_retrieve_response_code($post_attach_result) >= 300) {
-		error_log('Cinode Recruitment: attachment upload returned HTTP ' . wp_remote_retrieve_response_code($post_attach_result));
+function cinode_recruitment_subcontractor_groups($label, $allowed_ids_string, $selection_mode)
+{
+	$cinode_recruitment_options = get_option('cinode_recruitment_options');
+	$companyId = $cinode_recruitment_options['option_companyId'];
+	$token     = $cinode_recruitment_options['option_apiKey'];
+	$url       = 'https://api.cinode.app/v0.1/companies/' . $companyId . '/subcontractors/groups';
+
+	$args = array(
+		'headers' => array(
+			'Accept'        => 'text/plain, application/json, text/json, application/xml, text/xml',
+			'Content-Type'  => 'application/json',
+			'Authorization' => 'Bearer ' . $token,
+		),
+	);
+
+	$get_result    = wp_remote_get($url, $args);
+	$response_code = wp_remote_retrieve_response_code($get_result);
+
+	if ($response_code !== 200) {
+		return;
 	}
 
-	return $post_attach_result;
+	$groups = json_decode(wp_remote_retrieve_body($get_result), true);
+
+	if (empty($groups) || !is_array($groups)) {
+		return;
+	}
+
+	// Filter to allowed IDs if configured
+	$allowed_ids = array();
+	if (!empty($allowed_ids_string)) {
+		$allowed_ids = array_values(array_filter(array_map('intval', explode(',', $allowed_ids_string))));
+	}
+
+	if (!empty($allowed_ids)) {
+		$groups = array_values(array_filter($groups, function ($group) use ($allowed_ids) {
+			return in_array(intval($group['id']), $allowed_ids, true);
+		}));
+		// Preserve the shortcode-defined order
+		usort($groups, function ($a, $b) use ($allowed_ids) {
+			return array_search(intval($a['id']), $allowed_ids) - array_search(intval($b['id']), $allowed_ids);
+		});
+	}
+
+	if (empty($groups)) {
+		return;
+	}
+
+	echo '<label>' . esc_html($label) . '</label><br>';
+
+	if ($selection_mode === 'multiple') {
+		foreach ($groups as $group) {
+			$id   = intval($group['id']);
+			$name = esc_html($group['name'] ?? '');
+			echo '<label><input type="checkbox" name="subcontractorGroupIds[]" value="' . $id . '"> ' . $name . '</label><br>';
+		}
+	} else {
+		echo '<select name="subcontractorGroupIds[]" id="subcontractorGroupId">';
+		foreach ($groups as $group) {
+			$id   = intval($group['id']);
+			$name = esc_html($group['name'] ?? '');
+			echo '<option value="' . $id . '">' . $name . '</option>';
+		}
+		echo '</select><br>';
+	}
+}
+
+/**
+ * Allowed field names for multipart parts.
+ * Reject anything unexpected to prevent header injection via the name param.
+ */
+function cinode_recruitment_allowed_multipart_names()
+{
+	return array('files', 'File', 'title', 'ImportSkills');
+}
+
+/**
+ * Sanitize a filename for safe interpolation into a Content-Disposition header.
+ * Strips path components, quotes, CR/LF, and null bytes.
+ */
+function cinode_recruitment_sanitize_multipart_filename($filename)
+{
+	// Use WP's own sanitizer first (removes path traversal, special chars, etc.)
+	$filename = sanitize_file_name($filename);
+	// Strip characters that can break or inject into MIME headers
+	$filename = str_replace(array('"', "\r", "\n", "\0"), '', $filename);
+	return $filename;
+}
+
+function cinode_recruitment_multipart_post($url, $token, $parts, $timeout = 0)
+{
+	$boundary       = cinode_recruitment_boundary();
+	$body           = '';
+	$allowed_names  = cinode_recruitment_allowed_multipart_names();
+
+	foreach ($parts as $part) {
+		$name = $part['name'] ?? '';
+		if (!in_array($name, $allowed_names, true)) {
+			continue; // skip unknown field names
+		}
+
+		if (!isset($part['data'])) {
+			continue; // every part must carry data
+		}
+
+		$body .= '--' . $boundary . "\r\n";
+
+		if (!empty($part['filename'])) {
+			$safe_filename = cinode_recruitment_sanitize_multipart_filename($part['filename']);
+			$safe_type     = preg_replace('/[\r\n]/', '', $part['type'] ?? 'application/octet-stream');
+			$body .= 'Content-Disposition: form-data; name="' . $name . '"; filename="' . $safe_filename . "\"\r\n";
+			$body .= 'Content-Type: ' . $safe_type . "\r\n";
+		} else {
+			$body .= 'Content-Disposition: form-data; name="' . $name . '"' . "\r\n";
+			if (isset($part['type'])) {
+				$safe_type = preg_replace('/[\r\n]/', '', $part['type']);
+				$body .= 'Content-Type: ' . $safe_type . "\r\n";
+			}
+		}
+
+		$body .= "\r\n";
+		$body .= $part['data'] . "\r\n";
+	}
+
+	$body .= '--' . $boundary . "--\r\n";
+
+	$args = array(
+		'body'    => $body,
+		'headers' => array(
+			'Accept'        => 'text/plain, application/json, text/json, application/xml, text/xml',
+			'Content-Type'  => 'multipart/form-data; boundary=' . $boundary,
+			'Authorization' => 'Bearer ' . $token,
+		),
+	);
+
+	if ($timeout > 0) {
+		$args['timeout'] = $timeout;
+	}
+
+	return wp_remote_post($url, $args);
 }
 
 function cinode_recruitment_boundary()
@@ -520,27 +925,32 @@ function cinode_recruitment_apiTokenCheck()
 {
 	$cinode_recruitment_options = get_option('cinode_recruitment_options');
 	$companyId = $cinode_recruitment_options['option_companyId'];
-	$token = $cinode_recruitment_options['option_apiKey'];
-	$url = "https://api.cinode.app/v0.1/companies/" . $companyId;
+	$token     = $cinode_recruitment_options['option_apiKey'];
 
+	$cache_key = 'cinode_token_valid_' . md5((string) $companyId . (string) $token);
+	$cached    = get_transient($cache_key);
+	if ($cached !== false) {
+		return (bool) $cached;
+	}
+
+	$url  = 'https://api.cinode.app/v0.1/companies/' . $companyId;
 	$args = array(
 		'headers' => array(
-			'Accept' => 'text/plain, application/json, text/json, application/xml, text/xml',
-			'Content-Type' => 'application/json',
+			'Accept'        => 'text/plain, application/json, text/json, application/xml, text/xml',
+			'Content-Type'  => 'application/json',
 			'Authorization' => 'Bearer ' . $token,
 		),
 	);
 
-	$get_result = wp_remote_get($url, $args);
+	$get_result    = wp_remote_get($url, $args);
+	$json_response = json_decode(wp_remote_retrieve_body($get_result), true);
+	$is_valid      = !empty($json_response);
 
-	$json_response =  json_decode(wp_remote_retrieve_body($get_result), true);
+	set_transient($cache_key, $is_valid ? 1 : 0, 5 * MINUTE_IN_SECONDS);
 
-	if ($json_response) {
-		return true;
-	} else {
-		return false;
-	}
+	return $is_valid;
 }
+
 function cinode_recruitment_send_mail($email)
 {
 	$to = $email;
@@ -556,7 +966,7 @@ function cinode_recruitment_availableFrom($availableFrom_label)
 {
 ?>
 	<label for="availableFrom"><?php echo esc_html($availableFrom_label); ?></label><br>
-	<input type="date" id="availableFrom" />
+	<input type="date" id="availableFrom" name="availableFrom" />
 	<br>
 	<?php
 }
@@ -627,7 +1037,7 @@ function cinode_recruitment_parse_pipelines($pipelines_string, $stageIds)
 function cinode_recruitment_multiplepipelines($multiplepipelines_label, $pipelines)
 {
 	echo '<label for="selectedPipelineId">' . esc_html($multiplepipelines_label) . '</label>';
-	echo '<br><select id="selectedPipelineId">';
+	echo '<br><select id="selectedPipelineId" name="selectedPipelineId">';
 	echo '<option value="">Select</option>';
 
 	foreach ($pipelines as $pipeline) {
@@ -641,6 +1051,10 @@ add_shortcode('cinode', 'cinode_recruitment_shortcode');
 function cinode_recruitment_shortcode($atts = [])
 {
 	$atts = array_change_key_case((array) $atts, CASE_LOWER);
+	$has_shortcode_pipeline_config = array_key_exists('pipelineid', $atts)
+		|| array_key_exists('pipelinestageid', $atts)
+		|| array_key_exists('multiplepipelines', $atts)
+		|| array_key_exists('multiplepipeline_stageid', $atts);
 
 	$args = shortcode_atts(array(
 		'pipelineid' => 0,
@@ -674,14 +1088,70 @@ function cinode_recruitment_shortcode($atts = [])
 		'requiredfield_msg' => 'Required field.',
 		'formtitle' => '',
 		'invalidfile_msg' => 'Please attach a PDF, Word or OpenDocument file (max %s MB).',
+		// Recipient type
+		'recipient_type' => 'candidate',
+		// Subcontractor groups
+		'show_subcontractor_groups'     => '',
+		'subcontractor_group_ids'       => '',
+		'subcontractor_group_selection' => '',
+		'groups_label'                  => 'Apply to group:',
+		// CV settings
+		'cv_required' => '',
+		'parse_cv'    => '',
+		// Auto-join groups (no selector shown)
+		'auto_subcontractor_group_ids' => '',
+		// Subcontractor-specific field labels
+		'gender_label'       => 'Gender',
+		'gender_option_other'  => 'Other / prefer not to say',
+		'gender_option_male'   => 'Male',
+		'gender_option_female' => 'Female',
 	), $atts, $shortcode = "cinode");
 
-	$pipelines = cinode_recruitment_parse_pipelines($args['multiplepipelines'], $args['multiplepipeline_stageid']);
+	// Resolve settings: shortcode value overrides admin default.
+	$cinode_options = get_option('cinode_recruitment_options');
+	$cv_required = $args['cv_required'] !== '' ? (bool) $args['cv_required'] : (bool) ($cinode_options['option_cv_required'] ?? 0);
+	$parse_cv    = $args['parse_cv'] !== ''    ? (bool) $args['parse_cv']    : (bool) ($cinode_options['option_parse_cv']     ?? 0);
+	$show_subcontractor_groups   = $args['show_subcontractor_groups'] !== '' ? (bool) $args['show_subcontractor_groups'] : (bool) ($cinode_options['option_show_subcontractor_groups'] ?? 0);
+	$subcontractor_group_ids     = $args['subcontractor_group_ids']   !== '' ? $args['subcontractor_group_ids']   : ($cinode_options['option_subcontractor_group_ids']       ?? '');
+	$subcontractor_group_sel     = $args['subcontractor_group_selection'] !== '' ? $args['subcontractor_group_selection'] : ($cinode_options['option_subcontractor_group_selection'] ?? 'single');
+	$auto_group_ids              = $args['auto_subcontractor_group_ids'] !== '' ? $args['auto_subcontractor_group_ids'] : ($cinode_options['option_auto_subcontractor_group_ids'] ?? '');
+	$is_subcontractor = $args['recipient_type'] === 'subcontractor';
+	$effective_pipeline_id = 0;
+	$effective_pipeline_stage_id = 0;
 
-	// Routing values are signed so the REST endpoint can trust them without taking IDs from the visitor.
+	if (!$is_subcontractor) {
+		if ($has_shortcode_pipeline_config) {
+			$effective_pipeline_id = intval($args['pipelineid']);
+			$effective_pipeline_stage_id = intval($args['pipelinestageid']);
+		} else {
+			$default_pipeline_id = intval($cinode_options['option_default_candidate_pipeline_id'] ?? 0);
+			$default_pipeline_stage_id = intval($cinode_options['option_default_candidate_pipeline_stage_id'] ?? 0);
+
+			if ($default_pipeline_id > 0 && $default_pipeline_stage_id > 0) {
+				$effective_pipeline_id = $default_pipeline_id;
+				$effective_pipeline_stage_id = $default_pipeline_stage_id;
+			}
+		}
+	}
+
+	// Unique counter so multiple shortcodes on the same page each get
+	// distinct element IDs and their own per-form JS configuration.
+	static $cinode_form_uid = 0;
+	++$cinode_form_uid;
+	$uid = $cinode_form_uid;
+
+	// Subcontractors cannot be placed into pipelines; only candidates can.
+	$pipelines = $is_subcontractor ? array() : cinode_recruitment_parse_pipelines($args['multiplepipelines'], $args['multiplepipeline_stageid']);
+
+	// The API has no available-from date for subcontractors.
+	$show_available_from = !$is_subcontractor && $args['availablefrom_label'] !== '';
+
+	// These values are signed so the REST endpoint can trust them without
+	// taking the recipient type, groups or other IDs from the visitor.
 	$form_config = cinode_recruitment_sign_form_config(array(
-		'pipelineId' => intval($args['pipelineid']),
-		'pipelineStageId' => intval($args['pipelinestageid']),
+		'recipientType' => $is_subcontractor ? 'subcontractor' : 'candidate',
+		'pipelineId' => $effective_pipeline_id,
+		'pipelineStageId' => $effective_pipeline_stage_id,
 		'recruitmentManagerId' => intval($args['recruitmentmanagerid']),
 		'teamId' => intval($args['teamid']),
 		'companyAddressId' => intval($args['companyaddressid']),
@@ -692,7 +1162,13 @@ function cinode_recruitment_shortcode($atts = [])
 			return array('id' => $pipeline['id'], 'stageId' => $pipeline['stageId']);
 		}, $pipelines),
 		'locationSelect' => $args['location_label'] !== '',
-		'availableFrom' => $args['availablefrom_label'] !== '',
+		'availableFrom' => $show_available_from,
+		'cvRequired' => $cv_required,
+		'parseCv' => $parse_cv,
+		'groupSelect' => $is_subcontractor && $show_subcontractor_groups,
+		'groupMultiple' => $subcontractor_group_sel === 'multiple',
+		'groupIds' => cinode_recruitment_parse_ids($subcontractor_group_ids),
+		'autoGroupIds' => $is_subcontractor ? cinode_recruitment_parse_ids($auto_group_ids) : array(),
 	));
 
 	$max_file_size_mb = round(cinode_recruitment_max_file_size() / MB_IN_BYTES, 1);
@@ -706,31 +1182,47 @@ function cinode_recruitment_shortcode($atts = [])
 	<div class="wrap">
 
 		<h2><?php echo esc_html($args['formtitle']); ?></h2>
-		<div role="form" class="cinode-form" lang="en-US" dir="ltr">
-			<form action="#" method="post" id="cinode-form" enctype="multipart/form-data" data-cinode-config="<?php echo esc_attr($form_config); ?>">
+		<div role="form" class="cinode-form"
+			data-recipient-type="<?php echo $is_subcontractor ? 'subcontractor' : 'candidate'; ?>"
+			data-cv-required="<?php echo $cv_required ? 'true' : 'false'; ?>"
+			lang="en-US" dir="ltr">
+			<form action="#" method="post" id="cinode-form-<?php echo esc_attr($uid); ?>" enctype="multipart/form-data" data-cinode-config="<?php echo esc_attr($form_config); ?>">
 				<div>
 					<label><?php echo esc_html($args['firstname_label']); ?> *<br>
-						<span class=""><input type="text" id="first_name-input" name="first_name" value="" size="100%" class="text " aria-required="true" aria-invalid="false" placeholder=" "></span>
-						<span role="alert" id="first_name-required" class="alert-required" style="display: none"><?php echo esc_html($args['requiredfield_msg']); ?></span>
+						<span class=""><input type="text" id="first_name-input-<?php echo esc_attr($uid); ?>" name="first_name" value="" size="100%" class="text " aria-required="true" aria-invalid="false" placeholder=" "></span>
+						<span role="alert" id="first_name-required-<?php echo esc_attr($uid); ?>" class="alert-required cinode-firstname-required" style="display: none"><?php echo esc_html($args['requiredfield_msg']); ?></span>
 					</label><br>
 					<label><?php echo esc_html($args['lastname_label']); ?> *<br>
-						<span class=""><input type="text" id="last_name-input" name="last_name" value="" size="100%" class=" text " aria-required="true" aria-invalid="false" placeholder=" ">
-							<span role="alert" id="last_name-required" class="alert-required" style="display: none"><?php echo esc_html($args['requiredfield_msg']); ?></span></span> </label><br>
+						<span class=""><input type="text" id="last_name-input-<?php echo esc_attr($uid); ?>" name="last_name" value="" size="100%" class=" text " aria-required="true" aria-invalid="false" placeholder=" ">
+							<span role="alert" id="last_name-required-<?php echo esc_attr($uid); ?>" class="alert-required cinode-lastname-required" style="display: none"><?php echo esc_html($args['requiredfield_msg']); ?></span></span> </label><br>
 					<label><?php echo esc_html($args['email_label']); ?> *<br>
-						<span class=""><input type="email" id="email-input" name="email" value="" size="100%" class=" text " aria-required="true" aria-invalid="false" placeholder=" ">
-							<span role="alert" id="email-required" class="alert-required" style="display: none"><?php echo esc_html($args['requiredfield_msg']); ?></span></span>
+						<span class=""><input type="email" id="email-input-<?php echo esc_attr($uid); ?>" name="email" value="" size="100%" class=" text " aria-required="true" aria-invalid="false" placeholder=" ">
+							<span role="alert" id="email-required-<?php echo esc_attr($uid); ?>" class="alert-required cinode-email-required" style="display: none"><?php echo esc_html($args['requiredfield_msg']); ?></span></span>
 					</label><br>
 					<label><?php echo esc_html($args['phone_label']); ?><br>
-						<span class=""><input type="text" id="phone-input" placeholder=" " name="phone" value="" size="100%" class=" text" aria-required="false" aria-invalid="false"></span>
-						<span role="alert" id="phone-required" class="alert-required" style="display: none"><?php echo esc_html($args['requiredfield_msg']); ?></span>
+						<span class=""><input type="text" id="phone-input-<?php echo esc_attr($uid); ?>" placeholder=" " name="phone" value="" size="100%" class=" text" aria-required="false" aria-invalid="false"></span>
+						<span role="alert" id="phone-required-<?php echo esc_attr($uid); ?>" class="alert-required cinode-phone-required" style="display: none"><?php echo esc_html($args['requiredfield_msg']); ?></span>
 						</span>
 					</label><br>
+					<?php if (!$is_subcontractor) : // The API has no message field for subcontractors. ?>
 					<label><?php echo esc_html($args['message_label']); ?> <br>
-						<textarea class="autosize" cols="20" id="description-input" name="Description" size="100%" rows="2" style="overflow-wrap: break-word; resize: vertical; height: 150px;"></textarea>
+						<textarea class="autosize" cols="20" id="description-input-<?php echo esc_attr($uid); ?>" name="Description" size="100%" rows="2" style="overflow-wrap: break-word; resize: vertical; height: 150px;"></textarea>
 					</label><br>
+					<?php endif; ?>
 					<label><?php echo esc_html($args['linkedin_label']); ?><br>
-						<input data-val="true" size="100%" id="LinkedInUrl" name="LinkedInUrl" type="text" value="">
+						<input data-val="true" size="100%" id="LinkedInUrl-<?php echo esc_attr($uid); ?>" name="LinkedInUrl" type="text" value="">
 					</label> <br>
+
+					<?php if ($is_subcontractor) : ?>
+					<label><?php echo esc_html($args['gender_label']); ?> *<br>
+						<select id="gender-input-<?php echo esc_attr($uid); ?>" name="gender">
+							<option value="0"><?php echo esc_html($args['gender_option_other']); ?></option>
+							<option value="1"><?php echo esc_html($args['gender_option_male']); ?></option>
+							<option value="2"><?php echo esc_html($args['gender_option_female']); ?></option>
+						</select>
+						<span role="alert" id="gender-required-<?php echo esc_attr($uid); ?>" class="alert-required cinode-gender-required" style="display:none"><?php echo esc_html($args['requiredfield_msg']); ?></span>
+					</label><br>
+					<?php endif; ?>
 
 					<?php
 					$location_label = $args['location_label'];
@@ -738,36 +1230,42 @@ function cinode_recruitment_shortcode($atts = [])
 						cinode_recruitment_companyAddresses($location_label);
 					}
 
-					$availableFrom_label = $args['availablefrom_label'];
-					if ($availableFrom_label != '') {
-						cinode_recruitment_availableFrom($availableFrom_label);
+					if ($show_available_from) {
+						cinode_recruitment_availableFrom($args['availablefrom_label']);
 					}
 
 					if (!empty($pipelines)) {
 						cinode_recruitment_multiplepipelines($args['multiplepipelines_label'], $pipelines);
 					}
 
+					if ($is_subcontractor && $show_subcontractor_groups) {
+						cinode_recruitment_subcontractor_groups($args['groups_label'], $subcontractor_group_ids, $subcontractor_group_sel);
+					}
+
 					?>
 					<br>
-					<div for="file-upload" class="custom-file-upload ">
-							<?php echo esc_html($args['attachment_label']); ?>
-						<input id="file-upload" class="file-upload" type="file" accept="<?php echo esc_attr($accept); ?>" data-max-size="<?php echo intval(cinode_recruitment_max_file_size()); ?>" />
+					<div for="file-upload-<?php echo esc_attr($uid); ?>" class="custom-file-upload ">
+						<?php echo esc_html($args['attachment_label']); ?><?php if ($cv_required) echo ' *'; ?>
+						<input id="file-upload-<?php echo esc_attr($uid); ?>" class="file-upload" type="file" accept="<?php echo esc_attr($accept); ?>" data-max-size="<?php echo intval(cinode_recruitment_max_file_size()); ?>" />
 						<label class="file-name"></label>
+						<span role="alert" id="file-invalid-<?php echo esc_attr($uid); ?>" class="alert-required cinode-file-invalid" style="display:none"><?php echo esc_html(str_replace('%s', (string) $max_file_size_mb, $args['invalidfile_msg'])); ?></span>
+						<?php if ($cv_required) : ?>
+						<span role="alert" id="file-required-<?php echo esc_attr($uid); ?>" class="alert-required cinode-file-required" style="display:none"><?php echo esc_html($args['requiredfield_msg']); ?></span>
+						<?php endif; ?>
 					</div>
-					<span role="alert" id="file-invalid" class="alert-required" style="display: none"><?php echo esc_html(str_replace('%s', $max_file_size_mb, $args['invalidfile_msg'])); ?></span>
 					<br>
-					<input type="checkbox" name="terms" id="terms">
+					<input type="checkbox" name="terms" id="terms-<?php echo esc_attr($uid); ?>">
 					<a href="<?php echo esc_url($args['privacy_url']); ?>" rel="noopener noreferrer" target="_blank">
 						<?php echo esc_html($args['accept_label']); ?></a>
 					<br>
-					<span id="terms-validate" style="display:none; color:red;"> <?php echo esc_html($args['privacy_error']); ?></span>
+					<span id="terms-validate-<?php echo esc_attr($uid); ?>" class="cinode-terms-validate" style="display:none; color:red;"> <?php echo esc_html($args['privacy_error']); ?></span>
 					<input type="hidden" name="g-recaptcha-response" value="" id="g-recaptcha-response">
 					<?php cinode_recruitment_render_captcha(); ?>
 				</div>
 				<div class="row">
 					<div>
 						<br>
-						<p><input type="submit" id="submit" value="<?php echo esc_attr($args['submitbutton_label']); ?>"></p>
+						<p><input type="submit" id="submit-<?php echo esc_attr($uid); ?>" value="<?php echo esc_attr($args['submitbutton_label']); ?>"></p>
 					</div>
 				</div>
 				<div class="spinner" style="display: none;">
@@ -776,10 +1274,10 @@ function cinode_recruitment_shortcode($atts = [])
 					<div class="bounce3"></div>
 				</div>
 
-				<div class="alert" id="successful-submit-msg" style="display:none; background: green; color: white; text-align: center;">
+				<div class="alert cinode-success-msg" id="successful-submit-msg-<?php echo esc_attr($uid); ?>" style="display:none; background: green; color: white; text-align: center;">
 					<?php echo esc_html($args['successful-submit-msg']); ?>
 				</div>
-				<div class="alert" id="unsuccessful-submit-msg" style="display: none; background: red; color: white; text-align: center;">
+				<div class="alert cinode-error-msg" id="unsuccessful-submit-msg-<?php echo esc_attr($uid); ?>" style="display: none; background: red; color: white; text-align: center;">
 					<?php echo esc_html($args['unsuccessful-submit-msg']); ?>
 				</div>
 			</form>
